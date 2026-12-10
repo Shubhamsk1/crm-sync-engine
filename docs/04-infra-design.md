@@ -32,13 +32,15 @@ flowchart LR
 | `prometheus` | `prom/prometheus` | 9091 |
 | `grafana` | `grafana/grafana` | 3000 |
 
+The laptop file does not run Caddy. The VM Compose file adds Caddy on ports 80 and 443 in front of the Go processes.
+
 The Go processes run on the host during development (`go run`) and inside the same Compose file on the VM. `CRM_SYNC_ENV=local` may use `CRM_SYNC_KMS_MODE=local`, a key file that is gitignored. That mode exits when `CRM_SYNC_ENV=prod`.
 
 Prometheus scrapes the process metrics ports. Grafana is provisioned with the Prometheus datasource. Dashboards land with the units that emit the series. A dashboard with no series yet is not shipped as an empty JSON file.
 
 ## The VM
 
-One `t4g.medium` (2 vCPU, 4 GiB) in a public subnet, Elastic IP attached, security group allowing 22 from the operator, 443 from the internet, and nothing else. Postgres and Redis listen on the Docker network only. The root volume is 40 GB gp3. systemd runs `docker compose up`. Nightly `pg_dump` goes to a private S3 bucket in the same region, retained 7 days.
+One `t4g.medium` (2 vCPU, 4 GiB) in a public subnet, Elastic IP attached, security group allowing 22 from the operator, 80 and 443 from the internet, and nothing else. Caddy is the TLS terminator: it obtains a certificate with the ACME HTTP-01 challenge on port 80 and proxies 443 to `api`, `webhook-ingress`, and `mcp`. Webhook signatures and bearer tokens are not accepted on plaintext. Postgres and Redis listen on the Docker network only. The root volume is 40 GB gp3. systemd runs `docker compose up`. Nightly `pg_dump` goes to a private S3 bucket in the same region, retained 7 days.
 
 ```mermaid
 flowchart TB
@@ -47,7 +49,7 @@ flowchart TB
     vm[EC2 t4g.medium]
   end
   s3[(S3 dumps)]
-  kms[KMS]
+  kms[KMS CMK]
   internet --> vm
   vm --> s3
   vm --> kms
@@ -59,16 +61,23 @@ Terraform layout:
 deploy/terraform/
   modules/network/
   modules/vm/
+  modules/kms/
   modules/backup/
   envs/prod/
 ```
 
 ```hcl
+module "kms" {
+  source = "../../modules/kms"
+  alias  = "alias/crm-sync-engine/prod"
+}
+
 module "vm" {
   source        = "../../modules/vm"
   instance_type = "t4g.medium"
   volume_gb     = 40
   region        = "us-east-1"
+  kms_key_arn   = module.kms.arn
 }
 
 module "backup" {

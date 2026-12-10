@@ -7,7 +7,7 @@
 
 Something has to hand work to workers, cap how much of a backfill sits in front of a quiet tenant, and retry without creating a second copy of the same push.
 
-An earlier system this owner ran put every tenant on a shared RabbitMQ queue. One tenant's backlog filled the buffer. Everyone else waited behind it, including after the workers were scaled, because the messages were already in the queue in the wrong order. A relay that published far faster than the CRM could drain made more copies: delay queues, a sweeper, and redelivery, all of the same logical push. Fairness applied after the damage was in the broker.
+A shared broker queue hands out work in the order it was published. A tenant in backfill fills that buffer, and everyone else waits behind messages that are already queued. A publisher that runs faster than the CRM drains makes more copies of the same push. Fairness has to be decided when the worker takes the work, where the pending set is still visible.
 
 Kafka and NATS have the same shape at this size. They are a second queue in front of a queue we already have to write, because the push decision must commit with the canonical change.
 
@@ -15,7 +15,7 @@ The target rate is about 6 mutations per second steady, about 12 at a peak overl
 
 ## Decision
 
-Workers claim `outbox` rows with `FOR UPDATE SKIP LOCKED`. The claim gives each ready tenant at most `quantum` rows (50) per batch, skips a connection that already has `max_inflight` leased rows, and orders priority 1 first inside a tenant. Which tenant is first in the rotation is a cursor in the worker's memory. Backoff is `available_at`. There is one row per `(connection_id, record_id, op)`, so a retry updates that row instead of enqueueing another.
+The worker acquires rate-limit tokens first and claims second. A denial does not update `outbox`. A grant of `k` calls locks the connection row, increments `inflight_batches` by `k`, and claims `k` times `MaxBatchSize` rows with `FOR UPDATE SKIP LOCKED`. A cycle gives each ready tenant at most 2 call slots. Ready connections are read from `next_claim_at`, not from a scan of every pending row. Completion and reschedule match `claimed_by` and `claimed_at`. Backoff is `available_at` on a row this worker still owns. A dead row is not moved back to pending by a later merge.
 
 A broker is the right next step when one Postgres primary cannot sustain the claim-and-complete rate. That is a few thousand claims per second sustained, or a set of consumer codebases that must not share the primary. Neither is this system. If a broker is introduced later, it should carry the same per-tenant claim cap. A single shared queue repeats the starvation lesson.
 
@@ -29,7 +29,7 @@ A broker is the right next step when one Postgres primary cannot sustain the cla
 
 ## Alternatives
 
-RabbitMQ with a consistent-hash exchange and a fair relay was the previous draft. It still let a tenant's messages occupy a shard, and the relay's publish rate was unrelated to the CRM's drain rate. The starvation the owner already hit is the reason that design is not the one we implement.
+RabbitMQ with a consistent-hash exchange and a fair relay was the previous draft. It still let a tenant's messages occupy a shard, and the relay's publish rate was unrelated to the CRM's drain rate. Claiming after the token is granted is the same rule, applied to Postgres: do not take work the limiter will not send.
 
 Kafka and NATS were rejected as a second log with a second retention story. Postgres retention is a delete of sent dirty rows, which are not a history.
 

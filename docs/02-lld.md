@@ -43,10 +43,13 @@ The connector contract stays in `internal/connector` until a connector outside t
 
 | Parameter | Value |
 | --- | --- |
-| Claim quantum | 50 rows per ready tenant per batch |
-| Claim batch | 100 rows |
-| Lease | 2 min |
-| Priority | 0 bulk, 1 interactive and webhook fetch hints |
+| Claim slots | 2 HTTP calls per ready tenant per cycle, then the next tenant |
+| Rows per slot | `MaxBatchSize` for that connection and object (100 HubSpot, 200 Salesforce) |
+| In-flight cap | `crm_connections.inflight_batches`, concurrent HTTP calls, not rows. HubSpot 8, Salesforce 10 |
+| Lease | 2 min, owned by `(claimed_by, claimed_at)` |
+| HTTP deadline | 60 s. A call that needs longer extends the lease first and still leaves 30 s of slack |
+| Idle loop | Sleep until the sooner of `next_claim_at` and the limiter cooldown, clamped to 100 ms–5 s |
+| Priority | 0 bulk pushes and webhook fetch hints, 1 MCP and operator writes |
 | HubSpot ceiling | 11 requests/s, capacity 11, max in flight 8, batch 100, window 10 s |
 | HubSpot search ceiling | 5 requests/s |
 | Salesforce ceiling | 10 requests/s, capacity 10, max in flight 10, batch 200 |
@@ -326,7 +329,7 @@ cooldown_until_ms = now + retry_after_ms
 
 Daily exhaustion does not halve the rate. It sets the daily key and the caller parks the dirty row at `ResetAt`.
 
-If the script cannot run because Redis is down, the caller parks every claimed row it was about to send, and any row it tries to claim, with `available_at = now() + 30s`. It does not spin. Merge and webhook accept never call this package.
+If Redis is down, or Acquire denies the call, the worker does not claim. It sets `crm_connections.next_claim_at` to `now() + wait` (30 s when Redis is down, else the limiter's cooldown) and sleeps. Outbox rows are not updated on a denial. Merge of a payload already in Postgres, webhook accept, and MCP search do not call this package. A denial in the middle of a poll page is specified under Poll.
 
 Floats are `%.6f` strings. A missing bucket reseeds at the start fraction with tokens equal to capacity. The key TTL is 48 h, refreshed on use.
 
@@ -347,70 +350,77 @@ DO UPDATE SET
     WHEN outbox.status = 'inflight' THEN outbox.available_at
     ELSE now() END,
   status = CASE
-    WHEN outbox.status = 'inflight' THEN outbox.status
+    WHEN outbox.status IN ('inflight', 'dead') THEN outbox.status
     ELSE 'pending' END;
 ```
 
-A webhook hint has no canonical row yet. It upserts `op = fetch` with `record_id` null and `external_id` set, on conflict `(connection_id, external_id, op) WHERE record_id IS NULL`. The worker fetches, merges, and deletes the hint.
+A `dead` row stays dead. A later merge may refresh `state_version` on it, and does not reset `attempt` or clear the open dead letter. Only replay sets it back to `pending`.
 
-Claim, run by each worker. `$cursor` is the last tenant id this process served, kept in memory:
+A webhook hint has no canonical row yet. It upserts `op = fetch` at priority 0, with `record_id` null, on conflict `(connection_id, object_type, external_id, op) WHERE record_id IS NULL`. Contact 123 and deal 123 are different hints. The worker fetches, merges, and deletes the hint. Hints are lower priority than MCP writes.
+
+The worker asks the limiter before it claims. For each connection whose `next_claim_at` has passed, it takes at most 2 call slots for that tenant in this cycle, and only if `inflight_batches < max_inflight`. A denial or a Redis error sets `next_claim_at` and leaves `outbox` untouched. A grant of `k` slots then claims `k * MaxBatchSize` pending rows for that connection. The connection row is locked in the same statement, so two workers cannot both see a free counter:
 
 ```sql
-WITH ready AS (
-  SELECT DISTINCT tenant_id
-  FROM outbox
-  WHERE status = 'pending' AND available_at <= now()
+WITH locked AS (
+  SELECT id, max_inflight, inflight_batches
+  FROM crm_connections
+  WHERE id = $conn
+    AND status = 'connected'
+    AND next_claim_at <= now()
+  FOR UPDATE
 ),
-ordered AS (
-  SELECT tenant_id
-  FROM ready
-  ORDER BY (tenant_id <= $cursor), tenant_id
+budget AS (
+  SELECT LEAST($k, max_inflight - inflight_batches) AS slots
+  FROM locked
 ),
 picked AS (
-  SELECT q.id
-  FROM ordered t
-  JOIN LATERAL (
-    SELECT o.id
-    FROM outbox o
-    JOIN crm_connections c ON c.id = o.connection_id
-    WHERE o.tenant_id = t.tenant_id
-      AND o.status = 'pending'
-      AND o.available_at <= now()
-      AND c.status = 'connected'
-      AND (
-        SELECT count(*) FROM outbox i
-        WHERE i.connection_id = o.connection_id
-          AND i.status = 'inflight'
-          AND i.lease_until > now()
-      ) < c.max_inflight
-    ORDER BY o.priority DESC, o.available_at, o.id
-    LIMIT 50
-    FOR UPDATE OF o SKIP LOCKED
-  ) q ON true
-  LIMIT 100
+  SELECT o.id
+  FROM outbox o
+  WHERE o.connection_id = $conn
+    AND o.status = 'pending'
+    AND o.available_at <= now()
+    AND (SELECT slots FROM budget) > 0
+  ORDER BY o.priority DESC, o.available_at, o.id
+  LIMIT (SELECT slots * $batch_size FROM budget)
+  FOR UPDATE SKIP LOCKED
+),
+marked AS (
+  UPDATE outbox o
+  SET status = 'inflight',
+      claimed_by = $worker,
+      claimed_at = $now,
+      lease_until = $now + interval '2 minutes',
+      read_version = o.state_version
+  FROM picked
+  WHERE o.id = picked.id
+  RETURNING o.id
 )
-UPDATE outbox o
-SET status = 'inflight',
-    claimed_by = $worker,
-    claimed_at = now(),
-    lease_until = now() + interval '2 minutes'
-FROM picked
-WHERE o.id = picked.id
-RETURNING o.*;
+UPDATE crm_connections c
+SET inflight_batches = inflight_batches + CEIL(
+  (SELECT count(*)::numeric FROM marked) / $batch_size
+)
+WHERE c.id = $conn
+  AND EXISTS (SELECT 1 FROM marked);
 ```
 
-`FOR UPDATE OF o` locks the dirty row and not the connection row. Two workers skip locked rows. A connection at `max_inflight` contributes nothing until a lease ends.
+`$batch_size` is that connection's `MaxBatchSize`. The cap counts batches. Eight HubSpot slots can cover eight calls of 100 records, which is what the 5× batching bar needs. The old cap counted rows and was evaluated against a snapshot, so it neither capped nor filled a batch.
 
-Complete, after a successful CRM call:
+Ready connections come from `crm_connections.next_claim_at`, not from `SELECT DISTINCT tenant_id` over `outbox`. Enqueue sets `next_claim_at` to the earlier of its current value and the new row's `available_at`. The in-memory cursor only chooses which ready tenant goes first. Losing it on restart is harmless.
+
+There is no tight loop. If nothing is ready, the worker sleeps until the soonest `next_claim_at` or limiter cooldown, and never less than 100 ms or more than 5 s.
+
+Complete and reschedule are fenced with the lease owner. `$read_version` is the `state_version` copied into `read_version` at claim, which is the canonical version the worker actually read:
 
 ```sql
 DELETE FROM outbox
-WHERE id = $1 AND state_version = $2 AND status = 'inflight';
+WHERE id = $1
+  AND claimed_by = $worker
+  AND claimed_at = $claimed_at
+  AND read_version = $read_version
+  AND status = 'inflight';
 ```
 
-Zero rows means the version moved during the call. The worker sets the row back to `pending` with `available_at = now()` if it is still inflight. The next claim reads the new canonical state.
-
-Reschedule:
+Zero rows means the lease was stolen or the canonical version moved. A stolen lease is left alone. A moved version, still owned by this worker, is set back to `pending` with the same fence. The CRM HTTP client deadline is 60 s. Before a call that would outlive that, the worker extends `lease_until` with the same fence and aborts if the extension updates zero rows. A response that arrives after the deadline is discarded. Completion of a push writes `observed` for the target link and `last_synced` for the pushed fields in the same transaction as this delete. The values are the CRM response body when the CRM returns one, otherwise the values sent.
 
 ```sql
 UPDATE outbox
@@ -419,18 +429,19 @@ SET status = 'pending',
     attempt = attempt + $3,
     last_error = $4,
     lease_until = NULL
-WHERE id = $1 AND status = 'inflight';
+WHERE id = $1
+  AND claimed_by = $worker
+  AND claimed_at = $claimed_at
+  AND status = 'inflight';
 ```
 
-`$3` is 0 for a rate limit or Redis outage, and 1 for an unavailable error. A rate limit is not poison.
-
-Expired leases are the same reschedule with `available_at = now()` and no attempt increment, run at the start of each claim loop for rows whose `lease_until` has passed. There is no second copy of the row, so this cannot multiply work.
+`$3` is 0 for a rate limit, and 1 for an unavailable error. A rate limit is not poison. Redis being down never reaches this statement, because nothing was claimed. An expired lease is rescheduled with `available_at = now()` and no attempt increment, matching `claimed_by` of the expired lease so a newer owner is not cleared. `inflight_batches` decrements in that same transaction.
 
 ## Worker
 
-On start, connect to Postgres and Redis, refuse prod fault injection, and poll on a timer. On a message from the claim, load the canonical record and push, or fetch, according to `op`.
+On start, connect to Postgres and Redis, refuse prod fault injection, and poll on a timer. The claim loop acquires tokens, then leases rows. For a push it loads the canonical record at claim time. For a fetch it loads that one CRM record.
 
-SIGTERM stops new claims and waits up to 20 s for CRM calls already started. Rows still inflight are rescheduled to `now()` so another process can take them. The process then exits.
+SIGTERM stops new claims and waits up to 20 s for CRM calls already started. Rows this process still owns are rescheduled with the lease fence. The HTTP deadline is 60 s, inside the 2-minute lease, so a shutdown does not need to outlive the lease. The process then exits.
 
 The worker does not keep a private batch that collapses by arrival time. The unique dirty row is the coalesce. The payload is whatever `records` and `record_field_state` say at claim time.
 
@@ -465,7 +476,7 @@ type Letter struct {
 }
 ```
 
-An apply or merge error writes the letter with the error text and marks the dirty row `dead` in one transaction. Replay sets the letter to `replayed` and upserts the dirty row from the current canonical state. It does not reuse an old payload. Inbound replay clears `inbound_events.applied_at` for that event and enqueues `op = fetch` again.
+A merge or push error writes the letter with the error text and marks that record's dirty row `dead` in one transaction. A poll page does this per record, inside a savepoint, so one bad record does not roll back the page or freeze the cursor. Two contacts in one CRM with the same normalised email: the first keeps the canonical row, and the second is dead-lettered with `detail = duplicate_email`. Replay is the only way back from `dead`. It sets the letter to `replayed`, sets the dirty row to `pending`, and resets `attempt`. There is no `inbound_events` table and no inbound replay of a stored payload. Replaying a missed webhook enqueues a new fetch hint.
 
 ## Field mapping
 
@@ -527,44 +538,60 @@ fields:
 
 A `ref` resolves through `record_links`. If the parent contact is not linked yet, the deal push is rescheduled with `available_at = now() + 30s` and is not dead-lettered. Salesforce deal creates include `StageName` and `CloseDate`. A mapping that omits them fails at PUT time.
 
-`normalize` is a closed set: `trim`, `lower_email`. Unknown enum values for `stage` dead-letter that field, with `field_name` set, and leave the previous canonical value.
+`normalize` is a closed set: `trim`, `lower_email`, `e164_phone`. Phone fields use `e164_phone` so a CRM that reformats a number does not look like a new edit. Unknown enum values for `stage` dead-letter that field, with `field_name` set, and leave the previous canonical value.
 
 `UNIQUE (tenant_id, provider)` rejects a second portal. `UNIQUE (provider, external_account)` rejects two tenants connecting the same portal.
 
 ## Three-way merge
 
-`last_synced` on `record_field_state` is the base. `value` is the canonical value. Each link stores the last observed value for that field in `record_links.observed`.
+`last_synced` on `record_field_state` is the base, the value last confirmed on a destination after a push. `value` is canonical. `record_links.observed` holds the latest normalised value seen from that link, including the value read back after our own push.
 
-On a fetch from source S:
+On a fetch from source S, normalise with the field's normaliser, then write S's new observation before comparing:
 
-1. Normalise the incoming value.
-2. If it equals the normalised canonical value, stop. This is the echo check. It is per field, so a CRM that reformats a phone number or sends one property at a time does not depend on a hash of the whole record.
-3. If S's previous observed value equals `last_synced` and the incoming value does not, S is the only side that moved. S wins.
-4. If some other source's observed value also differs from `last_synced`, both sides moved. The owner wins when `conflict` is `source_of_truth` and the owner has a value. Otherwise the later `source_updated_at` wins. Otherwise the earlier entry in `source_priority` wins. Otherwise the canonical value stays.
-5. Write the winner to `value`, update S's observed value, and dirty every connection whose observed value now differs from the winner. Do not update `last_synced` until those pushes complete.
+| After that write, who differs from `last_synced` | Result |
+| --- | --- |
+| Nobody | No-op. This is the echo. It matches normalised canonical or the post-push observed value. |
+| Only S | S wins, including a second edit from S before the other side's push has completed. |
+| Only the other side | Keep canonical. Dirty S with a correction. |
+| Both | `source_of_truth` owner when one is set and has a value. Otherwise the later `source_updated_at`. Otherwise `source_priority`. Otherwise keep canonical. |
 
-A worked example, field `phone`, policy `three_way`, priority `[salesforce, hubspot]`.
+`provisional` is set when the policy is `source_of_truth`, the owner has no value yet, and another side's value is accepted. The owner's later write clears it and wins.
 
-**t0.** Both CRMs and `last_synced` are `+1-111`.
+Dirty every connection whose observed value differs from the winner. Do not dirty a link with `deleted_remote`. Do not change `last_synced` in this transaction.
 
-**t1.** Salesforce poll returns `+1-222`. HubSpot's observed value is still `+1-111`, equal to the base. Salesforce wins. Canonical becomes `+1-222`. HubSpot is dirtied. `last_synced` stays `+1-111` until the HubSpot push completes, then becomes `+1-222`.
+`last_synced` and `observed` for the target advance only in the fenced completion transaction, after the CRM accepts the push. The stored values are the response body when the CRM returns one, otherwise the payload sent. A dead-lettered push does not advance `last_synced`. A later successful replay does.
 
-**t2.** The HubSpot push succeeds. The next HubSpot poll returns `+1-222`, equal to canonical. No dirty row.
+A worked example, field `phone`, normaliser `e164_phone`, policy `three_way`, priority `[salesforce, hubspot]`.
 
-**t3.** Before that push, a HubSpot edit to `+1-000` is fetched, and Salesforce is already `+1-222`. Both differ from `last_synced`. Timestamps are record-level. The later one wins. If they tie, Salesforce wins by priority. The loser is dirtied.
+**t0.** Both observed values and `last_synced` are `+1-111`.
 
-Source-of-truth with `owner: hubspot` would have kept HubSpot's value in t3 and dirtied Salesforce, regardless of the timestamp.
+**t1.** Salesforce returns `+1-222`. After recording it, only Salesforce differs from the base. Salesforce wins. Canonical becomes `+1-222`. HubSpot is dirtied. `last_synced` stays `+1-111`.
 
-A 404 on fetch sets `record_links.deleted_remote = true` and `records.deleted_at` when every link is gone. Outbound skips `deleted_at`. The other CRM is not deleted. An operator clears `deleted_at` to resume. CRM-side merges of two records into one are not detected in the MVP.
+**t1b.** Salesforce returns `+1-333` before the HubSpot push completes. Recording it, Salesforce differs from the base and HubSpot's observed value still equals the base. Only Salesforce differs, so Salesforce wins again. This is the branch the previous wording left undefined.
+
+**t2.** The HubSpot push returns `+1-333` (or the CRM's formatting of it). Completion sets HubSpot's observed value and `last_synced` from that response. The next poll equals the observed value. No dirty row.
+
+**t3.** HubSpot is edited to `+1-000` and Salesforce is already `+1-333`, and `last_synced` is still `+1-111` because the push has not completed. Both differ. The later timestamp wins. A tie uses priority. The loser is dirtied.
+
+Source-of-truth with `owner: hubspot` keeps HubSpot's value in t3 and dirties Salesforce.
+
+## Deletes
+
+A change poll does not show a deleted row. Detection is separate and limiter-gated:
+
+- Salesforce: `queryAll` with `IsDeleted = true` and `SystemModstamp` at or after the watermark.
+- HubSpot: list with `archived=true`. The list is swept on the poll interval, paged, on the general request bucket.
+
+A detected delete sets `record_links.deleted_remote`. It does not delete the other CRM. It does not enqueue a push to the deleted connection, so an edit on the surviving side cannot recreate the deleted record. `POST /v1/records/{id}/undelete` is the only way to clear the flag, and it dirties that link. CRM-side merges of two records into one are not detected in the MVP.
 
 ## Matching and schema provisioning
 
 Backfill order for a new connection:
 
 1. OAuth callback stores tokens and sets status `provisioning`.
-2. The worker creates the correlation field (HubSpot unique property `crm_sync_engine_id`, Salesforce external id `Crm_Sync_Engine_Id__c` with field-level security for the integration user) and sets status `connected` only after a read-back succeeds.
-3. List-page the CRM into `records` and `record_links`. Contacts whose normalised email matches an existing canonical contact become `match_status = matched` on that record. A contact with no match becomes `match_status = new`. Deals stay `pending` until `POST /v1/matches/{id}/confirm` or until the operator rejects them.
-4. Only `matched` and `new` rows are dirtied for push. A `new` contact is created on the other CRM by correlation id. A `pending` deal is not pushed.
+2. The worker creates the correlation field where the API allows it (HubSpot unique property `crm_sync_engine_id`, Salesforce external id `Crm_Sync_Engine_Id__c`). Salesforce field creation needs the Metadata or Tooling API and admin rights. If that call is forbidden, status stays `provisioning` and `GET /v1/connections/{id}` returns the field definition for the operator to create by hand. Either way, status becomes `connected` only after a read-back of the field.
+3. List-page the CRM into `records` and `record_links`. Contacts whose normalised email matches an existing canonical contact become `match_status = matched`. A contact with no match becomes `new`. Deals stay `pending` until `POST /v1/matches/{id}/confirm` or until the operator rejects them.
+4. Each `matched` link is stamped before any field push: one limiter-budgeted write of `crm_sync_engine_id` onto the existing CRM record, then a read-back. `record_links.stamped_at` is set only after the read-back. An upsert by that id against an unstamped record would create a duplicate, so field pushes wait for the stamp. A `new` contact is created on the other CRM already carrying the id. A `pending` deal is not pushed.
 
 `UNIQUE (tenant_id, email_lower) WHERE object_type = 'contact' AND deleted_at IS NULL` makes the email match a constraint, not a best effort.
 
@@ -572,9 +599,15 @@ Backfill order for a new connection:
 
 One loop per `(connection, object)`, every 60 s, watermark `sync_cursors.high_water_at` overlapped by 2 minutes. There is no webhook state machine. Webhooks do not change the poll interval. A connection in `provisioning`, `paused`, `degraded`, or `revoked` is not polled.
 
+Salesforce incremental poll is SOQL on `SystemModstamp`, on the main request bucket.
+
+HubSpot's object list has no modified-since filter. That claim is STILL UNVERIFIED against a live account, and the design assumes it. Incremental poll therefore uses the CRM Search API: filter `hs_lastmodifieddate` at or after the watermark, sort by that property, page size 100. Search is capped at 5 requests per second and 10,000 results per query. A window that would exceed 10,000 results is split in half by time and searched as two queries, down to a 1-second window. A 1-second window that is still over the cap is dead-lettered with `detail = search_window_overflow`, the cursor moves past that second, and an alert is raised. Backfill does not use Search. It uses the list endpoint on the general 11 requests/s bucket. After downtime, the poll is the windowed search, not one query for the whole gap.
+
+Each record on a page is merged in its own savepoint. The cursor advances to the last record that committed. If Acquire denies a call mid-page, the page stops, the cursor stays at that last commit, and the connection's next poll waits out the cooldown. Records not yet merged are read again on the next poll. The RoundTripper does not skip the token check and does not keep calling.
+
 ## MCP
 
-Tools are registered with `mcp.AddTool` from `github.com/modelcontextprotocol/go-sdk/mcp`. Streamable HTTP uses `NewStreamableHTTPHandler` with `JSONResponse: true`, behind bearer-token middleware. The pinned module version is chosen when this package is implemented.
+Tools are registered with `mcp.AddTool` from `github.com/modelcontextprotocol/go-sdk/mcp`. Streamable HTTP uses `NewStreamableHTTPHandler` with `JSONResponse: true`, behind bearer-token middleware. Which protocol revision that SDK speaks, including any stateless mode, is STILL UNVERIFIED. The MCP milestone pins the module version in `go.mod` after checking it, and does not treat a date in this document as that check.
 
 `dry_run` omitted on a write is an error. `dry_run: true` never inserts an outbox row.
 
@@ -584,7 +617,7 @@ Request `{"query":"ada","limit":20}`. `limit` defaults to 20 and caps at 50. `qu
 
 Response contains `id`, allowlisted fields, and `updated_at`. No version vectors and no CRM tokens.
 
-Read calls count against `mcp_clients.read_limit_per_minute`.
+Read calls count against `mcp_clients.read_limit_per_minute`. The counter is a row in `mcp_rate_windows` keyed by client, kind, and window start, so a search does not touch Redis. The window is the UTC minute for reads and the UTC hour for writes. A window row expires with the retention job after it has ended.
 
 ### `update_deal_stage`
 
@@ -597,15 +630,17 @@ Preview response:
   "dry_run": true,
   "confirmation_id": "c0ffee00-0000-4000-8000-000000000001",
   "status": "pending_approval",
-  "state_version": 12,
+  "field": "stage",
   "expires_at": "2026-12-10T10:20:00Z",
   "diff": { "stage": { "from": "qualified", "to": "closed_won" } }
 }
 ```
 
-The stored hash covers `deal_id`, `stage`, `from`, `to`, and `state_version`. `POST /v1/approvals/{confirmation_id}` sets `approved` when the caller is the operator and the version is still current. A client with `requires_human_approval = false` is stored as `approved` at preview time. That flag is an explicit operator choice. The preview is still not a CRM write.
+The stored hash covers `deal_id`, `field`, `from`, and `to`. It does not cover `records.state_version`, so a merge of an unrelated field does not invalidate the preview. `GET /v1/approvals?status=pending_approval` is the inbox. There is no mail or push notification in the MVP. `POST /v1/approvals/{confirmation_id}` sets `approved` when the caller is the operator and the field's current value is still `from`. A client with `requires_human_approval = false` is stored as `approved` at preview time. That flag is an explicit operator choice. The preview is still not a CRM write.
 
-Commit request repeats the arguments with `dry_run: false` and the confirmation id. The server rejects a missing approval, a hash mismatch, a moved `state_version`, an expired row, or a write quota miss (`write_limit_per_hour`, default 60). The commit transaction consumes the confirmation, updates the field, increments `records.state_version`, upserts priority-1 dirty rows, and inserts the audit row.
+Commit request repeats the arguments with `dry_run: false` and the confirmation id. The server rejects a missing approval, a hash mismatch, a field value that is no longer `from`, an expired row, or a write quota miss. The commit transaction consumes the confirmation, updates the field, upserts a priority-1 dirty row, and inserts the audit row.
+
+`POST /v1/mcp-clients/{id}/rotate` stores a new token hash, returns the token once, and sets the previous token's `expires_at` to five minutes later so a running agent can swap.
 
 ### `log_activity`
 
@@ -638,7 +673,10 @@ Default deny. A missing scope row is a denial. Denials insert an audit row with 
 | `POST /v1/jobs/backfill` | List and match. Does not push `pending` deals. |
 | `POST /v1/matches/{link_id}/confirm` | `pending` to `matched` or `rejected` |
 | `POST /v1/dead-letters/{id}/replay` | Re-dirty from current state |
-| `POST /v1/approvals/{confirmation_id}` | Approve a preview |
+| `GET /v1/approvals` | List previews. Filter `status=pending_approval`. |
+| `POST /v1/approvals/{confirmation_id}` | Approve a preview when the field value is still `from` |
+| `POST /v1/records/{id}/undelete` | Clear `deleted_remote` and dirty that link |
+| `POST /v1/mcp-clients/{id}/rotate` | New bearer token, returned once |
 | `POST /v1/connections/{id}/pause` and `/resume` | Stop or start claims and polls |
 | `POST /v1/mcp-clients` | Create a client. The token is returned once. |
 | `POST /webhooks/hubspot` | App-level hint ingress |
@@ -678,7 +716,7 @@ sequenceDiagram
   participant OP as Operator
   participant WK as worker
   AG->>MCP: update_deal_stage dry_run true
-  MCP->>PG: store preview at state_version
+  MCP->>PG: store preview bound to the field value
   MCP-->>AG: pending_approval
   OP->>PG: POST approval
   AG->>MCP: dry_run false plus confirmation_id

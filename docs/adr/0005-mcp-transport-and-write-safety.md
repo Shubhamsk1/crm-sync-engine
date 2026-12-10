@@ -7,7 +7,7 @@
 
 Agents search contacts and change deal stage. The same process must not be a way to read OAuth tokens, to write a field the tenant did not allow, or to fire a CRM call because a model saw a tool and called it twice.
 
-The official Go SDK, `github.com/modelcontextprotocol/go-sdk/mcp`, speaks stdio and streamable HTTP. Stdio is what a local agent spawns. Streamable HTTP is what a remote agent connects to. The module docs on 10 Dec 2026 describe protocol 2026-07-28, including a stateless mode. The MCP milestone pins the version in `go.mod`.
+The official Go SDK, `github.com/modelcontextprotocol/go-sdk/mcp`, is the intended library for stdio and streamable HTTP. Which protocol revision it speaks is STILL UNVERIFIED. The MCP milestone pins the version in `go.mod` after that check.
 
 A dry-run followed by a second call with the same bearer token is the agent confirming itself. That stops an accidental single call. It does not stop a stolen token or a prompt-injected agent.
 
@@ -19,7 +19,7 @@ Every client is bound to one tenant. Middleware sets `app.tenant_id` from the cl
 
 `search_contacts` is a read of the canonical store. Results are allowlisted, the query must be at least two characters, and the tool description says the strings are untrusted CRM data. `update_deal_stage` is a write. `log_activity` is specified and ships with activities.
 
-A write with `dry_run: true` stores a preview bound to `state_version` and the from/to values. It does not insert an outbox row. Dry-run is not authorization.
+A write with `dry_run: true` stores a preview bound to the field name and the from/to values. It does not insert an outbox row. An unrelated change to the record does not invalidate it. A change to that field does. `GET /v1/approvals` is the inbox. Dry-run is not authorization.
 
 Clients default to `requires_human_approval`. The confirmation stays `pending_approval` until `POST /v1/approvals/{id}` from the operator. The later commit call is rejected if the approval is missing, if the version moved, or if the client's write quota is spent. MCP elicitation is an allowed additional prompt to a human who is actually present. It is not a substitute for the approval row when the flag is on.
 

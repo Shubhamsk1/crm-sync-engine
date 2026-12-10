@@ -1,6 +1,6 @@
 # Database design
 
-PostgreSQL 16 is the system of record and the work queue. Redis holds rate-limit state that can be rebuilt. Migrations use goose v3, SQL files under `db/migrations`, applied by `db.Up`. Repositories are sqlc-generated pgx in `internal/store`. There are no monthly partitions.
+PostgreSQL 16 is the system of record and the work queue. Redis holds rate-limit state that can be rebuilt. Migrations use goose v3, SQL files under `db/migrations`, applied by `db.Up`. Repositories are pgx in `internal/store`. `audit_log` is the only partitioned table, so retention can drop a month without a row delete. Every other table is plain.
 
 Numbers are assumption set A in the [high-level design](01-hld.md). Year 1 is 25 tenants and 5,000,000 canonical records.
 
@@ -28,7 +28,6 @@ Queue, dedupe, and audit. `outbox` is the dirty set, not a history.
 ```mermaid
 erDiagram
   tenants ||--o{ outbox : dirties
-  tenants ||--o{ inbound_events : receives
   tenants ||--o{ idempotency_keys : dedupes
   tenants ||--o{ dead_letters : parks
   tenants ||--o{ audit_log : records
@@ -92,6 +91,8 @@ CREATE TABLE crm_connections (
   auth_type        text NOT NULL DEFAULT 'oauth2' CHECK (auth_type = 'oauth2'),
   scopes           text[] NOT NULL DEFAULT '{}',
   max_inflight     int NOT NULL DEFAULT 8 CHECK (max_inflight > 0),
+  inflight_batches int NOT NULL DEFAULT 0 CHECK (inflight_batches >= 0),
+  next_claim_at    timestamptz NOT NULL DEFAULT now(),
   daily_reset_at   timestamptz,
   created_at       timestamptz NOT NULL DEFAULT now(),
   updated_at       timestamptz NOT NULL DEFAULT now(),
@@ -100,6 +101,10 @@ CREATE TABLE crm_connections (
   UNIQUE (tenant_id, provider),
   UNIQUE (provider, external_account)
 );
+
+CREATE INDEX crm_connections_ready_idx
+  ON crm_connections (next_claim_at)
+  WHERE status = 'connected';
 
 CREATE TRIGGER crm_connections_updated BEFORE UPDATE ON crm_connections
   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -222,6 +227,7 @@ CREATE TABLE record_links (
                     CHECK (match_status IN ('pending', 'matched', 'new', 'rejected')),
   observed        jsonb NOT NULL DEFAULT '{}',
   deleted_remote  boolean NOT NULL DEFAULT false,
+  stamped_at      timestamptz,
   confirmed_at    timestamptz,
   updated_at      timestamptz NOT NULL DEFAULT now(),
   UNIQUE (record_id, connection_id),
@@ -253,27 +259,6 @@ CREATE TABLE record_field_state (
 CREATE TRIGGER record_field_state_updated BEFORE UPDATE ON record_field_state
   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
-CREATE TABLE inbound_events (
-  id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  tenant_id         uuid NOT NULL REFERENCES tenants (id),
-  connection_id     uuid NOT NULL,
-  provider_event_id text NOT NULL,
-  object_type       text NOT NULL CHECK (object_type IN ('contact', 'deal', 'activity')),
-  external_id       text,
-  payload           jsonb NOT NULL DEFAULT '{}',
-  received_at       timestamptz NOT NULL DEFAULT now(),
-  applied_at        timestamptz,
-  FOREIGN KEY (tenant_id, connection_id)
-    REFERENCES crm_connections (tenant_id, id)
-);
-
-CREATE INDEX inbound_events_lookup_idx
-  ON inbound_events (connection_id, provider_event_id);
-
-CREATE INDEX inbound_events_unapplied_idx
-  ON inbound_events (received_at)
-  WHERE applied_at IS NULL;
-
 CREATE TABLE outbox (
   id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id       uuid NOT NULL REFERENCES tenants (id),
@@ -286,6 +271,7 @@ CREATE TABLE outbox (
   status          text NOT NULL DEFAULT 'pending'
                     CHECK (status IN ('pending', 'inflight', 'dead')),
   state_version   bigint NOT NULL DEFAULT 0,
+  read_version    bigint,
   available_at    timestamptz NOT NULL DEFAULT now(),
   claimed_at      timestamptz,
   claimed_by      text,
@@ -309,7 +295,7 @@ CREATE UNIQUE INDEX outbox_push_uidx
   WHERE record_id IS NOT NULL;
 
 CREATE UNIQUE INDEX outbox_fetch_uidx
-  ON outbox (connection_id, external_id, op)
+  ON outbox (connection_id, object_type, external_id, op)
   WHERE record_id IS NULL AND external_id IS NOT NULL;
 
 CREATE INDEX outbox_pending_idx
@@ -370,7 +356,7 @@ CREATE INDEX dead_letters_open_idx
   WHERE status = 'open';
 
 CREATE TABLE audit_log (
-  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  id              uuid NOT NULL DEFAULT gen_random_uuid(),
   tenant_id       uuid,
   actor_type      text NOT NULL CHECK (actor_type IN ('mcp_client', 'operator', 'system')),
   actor_id        uuid,
@@ -384,8 +370,15 @@ CREATE TABLE audit_log (
   result          text NOT NULL CHECK (result IN (
                     'allowed', 'denied', 'preview', 'queued', 'rejected'
                   )),
-  created_at      timestamptz NOT NULL DEFAULT now()
-);
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (created_at, id)
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE audit_log_2026_12 PARTITION OF audit_log
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+CREATE TABLE audit_log_2027_01 PARTITION OF audit_log
+  FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+CREATE TABLE audit_log_default PARTITION OF audit_log DEFAULT;
 
 CREATE TRIGGER audit_log_no_update
   BEFORE UPDATE OR DELETE ON audit_log
@@ -426,13 +419,23 @@ CREATE TABLE mcp_scopes (
   UNIQUE (client_id, tool_name, object_type)
 );
 
+CREATE TABLE mcp_rate_windows (
+  client_id    uuid NOT NULL REFERENCES mcp_clients (id),
+  tenant_id    uuid NOT NULL REFERENCES tenants (id),
+  kind         text NOT NULL CHECK (kind IN ('read', 'write')),
+  window_start timestamptz NOT NULL,
+  count        int NOT NULL DEFAULT 0,
+  PRIMARY KEY (client_id, kind, window_start)
+);
+
 CREATE TABLE mcp_confirmations (
   id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   client_id       uuid NOT NULL REFERENCES mcp_clients (id),
   tenant_id       uuid NOT NULL REFERENCES tenants (id),
   tool_name       text NOT NULL,
   request_hash    bytea NOT NULL,
-  state_version   bigint NOT NULL,
+  field_name      text NOT NULL,
+  from_value      jsonb,
   preview         jsonb NOT NULL,
   status          text NOT NULL DEFAULT 'pending_approval'
                     CHECK (status IN (
@@ -459,31 +462,33 @@ CREATE ROLE crm_mcp NOINHERIT;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   tenants, crm_connections, credentials, sync_cursors, sync_jobs,
   field_mappings, records, record_links, record_field_state,
-  inbound_events, outbox, idempotency_keys, dead_letters
+  outbox, idempotency_keys, dead_letters, mcp_rate_windows
   TO crm_worker;
 GRANT INSERT, SELECT ON audit_log TO crm_worker;
 
-GRANT SELECT ON crm_connections TO crm_webhook;
-GRANT INSERT, SELECT ON inbound_events, outbox, idempotency_keys TO crm_webhook;
+GRANT SELECT, UPDATE ON crm_connections TO crm_webhook;
+GRANT INSERT, UPDATE, SELECT ON outbox, idempotency_keys TO crm_webhook;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   tenants, operators, crm_connections, credentials, sync_cursors, sync_jobs,
   field_mappings, records, record_links, record_field_state,
-  dead_letters, mcp_clients, mcp_scopes, mcp_confirmations
+  dead_letters, mcp_clients, mcp_scopes, mcp_confirmations, mcp_rate_windows
   TO crm_api;
-GRANT INSERT, SELECT ON audit_log, outbox, idempotency_keys, inbound_events TO crm_api;
+GRANT INSERT, UPDATE, SELECT ON outbox, idempotency_keys TO crm_api;
+GRANT INSERT, SELECT ON audit_log TO crm_api;
 
 GRANT SELECT ON
   records, record_links, record_field_state, field_mappings,
   crm_connections, mcp_clients, mcp_scopes, mcp_confirmations, audit_log,
-  outbox, idempotency_keys
+  outbox, idempotency_keys, mcp_rate_windows
   TO crm_mcp;
-GRANT INSERT, UPDATE ON records, record_field_state, mcp_confirmations TO crm_mcp;
+GRANT INSERT, UPDATE ON records, record_field_state, mcp_confirmations, mcp_rate_windows TO crm_mcp;
 GRANT UPDATE ON mcp_clients TO crm_mcp;
-GRANT INSERT ON outbox, idempotency_keys, audit_log TO crm_mcp;
+GRANT INSERT, UPDATE ON outbox TO crm_mcp;
+GRANT INSERT ON idempotency_keys, audit_log TO crm_mcp;
 
 GRANT SELECT, DELETE ON
-  idempotency_keys, inbound_events, dead_letters, credentials, mcp_confirmations
+  idempotency_keys, dead_letters, credentials, mcp_confirmations, mcp_rate_windows
   TO crm_retention;
 
 ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
@@ -504,8 +509,6 @@ ALTER TABLE record_links ENABLE ROW LEVEL SECURITY;
 ALTER TABLE record_links FORCE ROW LEVEL SECURITY;
 ALTER TABLE record_field_state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE record_field_state FORCE ROW LEVEL SECURITY;
-ALTER TABLE inbound_events ENABLE ROW LEVEL SECURITY;
-ALTER TABLE inbound_events FORCE ROW LEVEL SECURITY;
 ALTER TABLE outbox ENABLE ROW LEVEL SECURITY;
 ALTER TABLE outbox FORCE ROW LEVEL SECURITY;
 ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY;
@@ -516,6 +519,8 @@ ALTER TABLE mcp_clients ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_clients FORCE ROW LEVEL SECURITY;
 ALTER TABLE mcp_confirmations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_confirmations FORCE ROW LEVEL SECURITY;
+ALTER TABLE mcp_rate_windows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_rate_windows FORCE ROW LEVEL SECURITY;
 ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_log FORCE ROW LEVEL SECURITY;
 
@@ -550,9 +555,6 @@ CREATE POLICY mcp_tenant ON record_field_state TO crm_mcp
   USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
   WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
 
-CREATE POLICY mcp_tenant ON inbound_events TO crm_mcp
-  USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
-
 CREATE POLICY mcp_tenant ON outbox TO crm_mcp
   USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
   WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
@@ -569,6 +571,10 @@ CREATE POLICY mcp_tenant ON mcp_clients TO crm_mcp
   WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
 
 CREATE POLICY mcp_tenant ON mcp_confirmations TO crm_mcp
+  USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
+  WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+
+CREATE POLICY mcp_tenant ON mcp_rate_windows TO crm_mcp
   USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
   WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
 
@@ -618,10 +624,6 @@ CREATE POLICY operator_all ON record_field_state TO crm_api
   USING (current_setting('app.actor', true) = 'operator')
   WITH CHECK (current_setting('app.actor', true) = 'operator');
 
-CREATE POLICY operator_all ON inbound_events TO crm_api
-  USING (current_setting('app.actor', true) = 'operator')
-  WITH CHECK (current_setting('app.actor', true) = 'operator');
-
 CREATE POLICY operator_all ON outbox TO crm_api
   USING (current_setting('app.actor', true) = 'operator')
   WITH CHECK (current_setting('app.actor', true) = 'operator');
@@ -639,6 +641,10 @@ CREATE POLICY operator_all ON mcp_clients TO crm_api
   WITH CHECK (current_setting('app.actor', true) = 'operator');
 
 CREATE POLICY operator_all ON mcp_confirmations TO crm_api
+  USING (current_setting('app.actor', true) = 'operator')
+  WITH CHECK (current_setting('app.actor', true) = 'operator');
+
+CREATE POLICY operator_all ON mcp_rate_windows TO crm_api
   USING (current_setting('app.actor', true) = 'operator')
   WITH CHECK (current_setting('app.actor', true) = 'operator');
 
@@ -668,8 +674,8 @@ A fetch hint may have a null `record_id` when the external id has not been linke
 | `record_links` unique `(record_id, connection_id)` | Fan-out. |
 | `record_links_external_idx` | Fetch by CRM id. |
 | `record_field_state` primary key | Merge reads one field. |
-| `inbound_events_lookup_idx` | Not unique. Uniqueness of a delivery is `idempotency_keys`. |
-| `outbox_push_uidx`, `outbox_fetch_uidx` | One dirty row per push, one hint per external id. |
+| `crm_connections_ready_idx` | Connections whose `next_claim_at` has passed. This replaces a scan of every pending outbox row. |
+| `outbox_push_uidx`, `outbox_fetch_uidx` | One dirty row per push. One fetch hint per connection, object, and external id. |
 | `outbox_pending_idx` | The claim's tenant scan. |
 | `outbox_inflight_conn_idx` | The in-flight cap count. |
 | `idempotency_keys` primary key | Webhook dedupe and Pipedrive create intent. |
@@ -685,29 +691,29 @@ A fetch hint may have a null `record_id` when the external id has not been linke
 
 | Table | Retention |
 | --- | --- |
-| `outbox` | Deleted on successful complete. `dead` rows stay until replay or discard. |
-| `inbound_events` | 14 days after `applied_at`. |
+| `outbox` | Deleted on successful complete. `dead` rows stay until replay or discard. A merge does not set `dead` back to `pending`. |
 | `idempotency_keys` | Delete where `expires_at < now()`. Callers set a 14-day expiry. |
 | `dead_letters` | 30 days after `closed_at`. `open` rows stay. |
-| `audit_log` | 13 months, batched delete. |
+| `audit_log` | 13 months, by dropping the month partition. `crm_migrator` runs that DDL. Application roles cannot `DELETE` or `TRUNCATE`. The row trigger still rejects those. Partition drop is the one privileged retention path, and it is the reason this table is partitioned when the others are not. |
 | `credentials` | Delete rows whose `retired_at` is older than 1 day. |
 | `mcp_confirmations` | Delete consumed or expired rows after 7 days. |
+| `mcp_rate_windows` | Delete windows that ended more than a day ago. |
 
-`cmd/retention` runs nightly. There is no partition to drop.
+`cmd/retention` runs the batched deletes nightly. The audit month partition is dropped by `crm_migrator`, which is the only role that runs that DDL.
 
 ## Transaction boundaries
 
-**Webhook hint.** Insert `idempotency_keys` (`inbound_webhook`) `ON CONFLICT DO NOTHING RETURNING`. If a row comes back, insert `inbound_events` and upsert the fetch hint. Commit, then 200. `crm_webhook` has `SELECT` because `RETURNING` requires it.
+**Webhook hint.** Insert `idempotency_keys` (`inbound_webhook`) `ON CONFLICT DO NOTHING RETURNING`. If a row comes back, upsert the fetch hint. That upsert is `INSERT ... ON CONFLICT DO UPDATE`, so `crm_webhook` has `UPDATE` on `outbox` as well as `INSERT` and `SELECT`. Commit, then 200.
 
-**Poll page and merge.** Upsert `records` (increment `state_version` when canonical changes), `record_field_state`, `record_links`, and push rows in `outbox`. Advance `sync_cursors`. One transaction. The CRM read happened before it, through the limiter.
+**Poll page and merge.** Each record is its own savepoint: upsert `records`, `record_field_state`, `record_links`, and push rows. A unique-email failure or any other merge error rolls back that savepoint, writes `dead_letters`, and the page continues. The cursor advances to the last committed record. The CRM read happened before the page, through the limiter. A denial mid-page stops the page and does not advance the cursor past unmerged records.
 
-**Claim and complete.** The claim statement in the low-level design is one transaction. The CRM call is outside it. Complete is a `DELETE` that matches `state_version`, or a reschedule. `crm_worker` holds those privileges. It has no `UPDATE` on `mcp_clients` or `mcp_scopes`.
+**Claim and complete.** Acquire first. The claim statement locks `crm_connections` and updates `inflight_batches` in the same transaction as the row leases. The CRM call is outside it. Complete and reschedule match `claimed_by` and `claimed_at`. Completion also writes `last_synced` and the target's `observed`. `crm_worker` holds those privileges. It has no `UPDATE` on `mcp_clients` or `mcp_scopes`.
 
 **MCP preview.** Insert `mcp_confirmations` and `audit_log`. No outbox row.
 
-**Approval.** `crm_api` sets the confirmation to `approved` when `state_version` still matches `records.state_version`.
+**Approval.** `crm_api` sets the confirmation to `approved` when `field_name`'s current value still equals `from_value`. `GET /v1/approvals` lists them.
 
-**MCP commit.** Consume the confirmation, update the field, increment `state_version`, upsert a priority-1 push row, insert the audit row. One transaction. `crm_mcp` can `SELECT` `crm_connections` to find the destination, and `SELECT` `audit_log` so `RETURNING` works.
+**MCP commit.** Consume the confirmation, update the field, upsert a priority-1 push row, insert the audit row, and increment the write window in `mcp_rate_windows`. The outbox upsert needs `UPDATE` on `outbox`, which `crm_mcp` and `crm_api` (replay) both have. `crm_mcp` can `SELECT` `crm_connections` and `audit_log`.
 
 **Replay.** Insert or update the dirty row from current canonical state and mark the letter `replayed`.
 

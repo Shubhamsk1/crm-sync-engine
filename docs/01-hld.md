@@ -163,16 +163,15 @@ The poll is the source of truth. A webhook inserts one `outbox` row with `op = f
 
 ```mermaid
 flowchart TD
-  dirty[One dirty row per connection and record]
-  claim[Worker claims a fair batch with SKIP LOCKED]
-  lim[Acquire Redis tokens]
+  lim[Acquire Redis tokens for N calls]
+  claim[Claim N times MaxBatchSize rows]
   up[Upsert by correlation id]
-  done[Delete the row if the state version is unchanged]
-  park[Set available_at and return the row to pending]
+  done[Fenced delete if the read version is unchanged]
+  park[Reschedule the owned lease]
   dead[Insert dead_letters]
-  dirty --> claim --> lim
-  lim -->|granted| up
-  lim -->|denied or Redis down| park
+  wait[Set next_claim_at and do not touch outbox]
+  lim -->|granted| claim --> up
+  lim -->|denied or Redis down| wait
   up -->|success and version matches| done
   up -->|version moved| park
   up -->|retryable| park
@@ -181,7 +180,7 @@ flowchart TD
 
 HubSpot batch upsert uses `idProperty = crm_sync_engine_id`. Salesforce sObject Collections upsert uses `Crm_Sync_Engine_Id__c` with `allOrNone = false`. A whole-batch HubSpot rejection is bisected down to the bad record. Whether HubSpot rejects the whole batch for one bad row is an open question; the bisect is correct either way.
 
-If the canonical `state_version` changes while the CRM call is in flight, the completion does not delete the row. The next claim pushes the newer state. That is the serialization B1 required: there is only one dirty row, and only one worker can hold it.
+The worker acquires tokens before it claims. A denial does not lease rows. Completion is fenced by the worker id and the claim timestamp, and it deletes the row only when the version it read is still current. The HTTP deadline sits inside the lease. That is the serialization: one dirty row, one owner, and a late response cannot finish a lease it no longer holds.
 
 ### MCP write
 
@@ -201,7 +200,7 @@ Search never enters this path. A client with `requires_human_approval` (the defa
 
 **At-least-once on the wire.** Polls overlap their watermark. Providers retry webhooks. A worker can crash after the CRM accepts a call and before it deletes the dirty row. The next claim sends the same latest state.
 
-**Exactly-once database transition where a unique key exists.** Webhook ingest inserts `idempotency_keys` in the same transaction as the fetch hint. The dirty row is unique on `(connection_id, record_id, op)`. Two appliers cannot both commit a merge of the same inbound event: `inbound_events.applied_at` is flipped from null in the merge transaction.
+**Exactly-once database transition where a unique key exists.** Webhook ingest inserts `idempotency_keys` in the same transaction as the fetch hint. There is no second event table. The dirty row is unique on `(connection_id, record_id, op)` for a push, and on `(connection_id, object_type, external_id, op)` for a fetch hint. A poll page commits each record in its own savepoint, so one bad record becomes a dead letter and the cursor still moves.
 
 **Effectively-exactly-once on HubSpot and Salesforce.** We upsert by the correlation id we provisioned. A repeated call converges to one CRM record. We do not send an idempotency key to the CRM. None of these APIs accept one. The dedupe is the single dirty row plus that correlation field.
 
@@ -223,7 +222,7 @@ Private-app HubSpot limits (100 or 190 per 10 seconds, and the daily pools of 25
 
 The start rate is 30% of the ceiling. Additive increase is 5% of the ceiling, at most once per 30 seconds with no applied decrease. A 429 halves the rate at most once per provider window. Further 429s for requests that were issued before that decrease are ignored. The floor is the greater of 0.5 requests per second and 5% of the ceiling. A daily exhaustion sets `available_at` to the provider reset and does not dead-letter the row.
 
-Redis is consulted only by connector HTTP. Webhook accept, the merge of a payload we already have, and MCP search do not touch Redis. If Redis is down, every tenant's outbound rows park with `available_at = now() + 30s`. Inbound merge of an already fetched payload continues. That is the blast radius: all outbound pauses together, and inbound catch-up from data we already stored does not.
+Redis is consulted only by connector HTTP. Webhook accept, the merge of a payload we already have, and MCP search do not touch Redis. MCP quotas live in Postgres. If Redis is down, the worker does not claim. It waits 30 s and tries Acquire again. Inbound merge of an already fetched payload continues. That is the blast radius: all outbound pauses together, and no outbox row is rewritten just because Redis is down.
 
 ## Failure modes
 
@@ -233,13 +232,13 @@ Redis is consulted only by connector HTTP. Webhook accept, the merge of a payloa
 | Duplicate webhook | Unique key conflict, 200 | Nothing |
 | Worker killed after the CRM accepted and before the row was cleared | Lease expires, another claim pushes the latest state | One CRM record on HubSpot or Salesforce |
 | Two edits of one record | One dirty row, one claim | The latest canonical state is what gets pushed |
-| Redis unavailable | Outbound `available_at` moves 30 s out. No HTTP calls. | Outbound pauses for every tenant. MCP search and webhook accept keep working. |
+| Redis unavailable | No claim. `next_claim_at` moves 30 s out. | Outbound pauses for every tenant. MCP search and webhook accept keep working. |
 | Postgres unavailable | Webhook returns 500 so the provider retries. | Outage until the process can write again. |
 | Burst 429 | One AIMD decrease per window, row parked at `Retry-After` | That connection slows. Other connections keep their buckets and their claim share. |
 | Daily budget exhausted | `available_at` at the reset time | That connection waits. No dead letter. |
 | 401 after one refresh | Connection `degraded`, row dead-lettered as `auth` | Operator reconnects OAuth. |
 | Validation error | Dead letter, including a field name when one field is the cause | Replay after the mapping is fixed. |
-| One tenant backfills | The claim takes at most `quantum` of that tenant's rows per batch | Other tenants' priority-1 rows stay inside the lag target. |
+| One tenant backfills | The cycle grants that tenant at most 2 call slots, then serves the next tenant | Other tenants' priority-1 rows stay inside the lag target. |
 | Stolen MCP token | Scope, quota, and human approval still apply | Disable the client. Only the token hash is stored. |
 | Forgotten tenant predicate on the MCP role | RLS returns zero rows | The call fails closed. |
 | VM disk loss | Restore the latest S3 dump | Up to 24 h of writes are gone. |
@@ -249,7 +248,7 @@ Redis is consulted only by connector HTTP. Webhook accept, the merge of a payloa
 
 At A5 the primary handles on the order of tens of transactions per second. The claim query is a lateral read of the pending index, not a broker.
 
-Workers scale by running more than one process against the same database. Each claim uses `FOR UPDATE SKIP LOCKED`, so they do not take the same row. Fairness is in that query: each ready tenant contributes at most `quantum` rows (50) to a batch, and a connection with `max_inflight` rows already leased is skipped. The rotation cursor that decides which tenant is first lives in the worker's memory. Losing it on restart is harmless.
+Workers scale by running more than one process against the same database. Each claim locks the connection row, increments `inflight_batches`, and takes `SKIP LOCKED` rows for that many batches. A cycle gives each ready tenant at most 2 call slots before the next tenant. Ready connections are those whose `next_claim_at` has passed. The worker does not scan every pending outbox row to discover tenants. The rotation cursor lives in memory. Losing it on restart is harmless.
 
 The scale-out path, when a single VM is no longer enough, is in the infrastructure design: managed Postgres, managed Redis, and more worker tasks. A broker becomes worth considering only when one primary cannot sustain the claim rate, which is orders of magnitude above this target. The ADR on the work queue states that threshold.
 
@@ -311,8 +310,8 @@ These are unresolved on purpose. Implementation must not invent an answer silent
 3. **Pipedrive change attribution.** The webhook field names for the acting user and the change source are STILL UNVERIFIED. Needed only for the Pipedrive milestone, for echo suppression.
 4. **Activity external ids.** Whether HubSpot engagements, Salesforce Task or Event, and Pipedrive activities accept a unique custom id suitable for upsert is STILL UNVERIFIED. Activities are not in the MVP.
 5. **Public-app HubSpot daily pool.** The burst limit of 110 per 10 seconds is the published OAuth figure. A single daily integer for public apps is STILL UNVERIFIED. The worker treats a `DAILY` 429 as exhaustion and parks until the reset the response describes.
-
-The Go SDK's streamable HTTP handler and protocol 2026-07-28 were checked against the module docs on 10 Dec 2026. The MCP milestone pins the module version in `go.mod` rather than trusting that note alone.
+6. **HubSpot list filters.** The design assumes the object list endpoint has no modified-since filter, so incremental poll uses CRM Search with a 10,000-result cap and time-window splits. That assumption is STILL UNVERIFIED against a live portal.
+7. **MCP SDK protocol.** Which revision of the protocol `github.com/modelcontextprotocol/go-sdk` speaks, including a stateless streamable HTTP mode, is STILL UNVERIFIED. The MCP milestone pins the module after checking it.
 
 ## Document map
 

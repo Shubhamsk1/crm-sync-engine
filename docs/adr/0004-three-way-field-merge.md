@@ -15,7 +15,7 @@ Some fields have a real owner. Deal stage often belongs to Salesforce when email
 
 Each mapped field stores its canonical value and the last value we successfully synced, on `record_field_state`. A source that still equals the base is unchanged. A source that moved, while every other source still equals the base, wins. Both sides moved: the field's source-of-truth owner wins when one is configured and has written; otherwise the later `source_updated_at` wins; otherwise `source_priority`; otherwise the stored canonical value stays.
 
-The winner is written to canonical state, the dirty set is updated for the side that lost, and `last_synced` becomes the winner only after that push completes. Echoes are per-field equality after normalisation, not a hash of the whole payload.
+The comparison happens after the new observation is recorded, so a second edit from the same side before the push completes is "only this side differs" and wins again. `last_synced` and the target's observed value are written in the fenced completion transaction, from the CRM response when there is one. A dead-lettered push does not move the base. Echoes are per-field equality after `trim`, `lower_email`, or `e164_phone`, against canonical or the post-push observed value.
 
 Deletes are not a merge. The MVP tombstones the local row and does not push a delete.
 
