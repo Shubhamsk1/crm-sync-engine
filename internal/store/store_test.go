@@ -156,6 +156,28 @@ func TestRepository(t *testing.T) {
 	if err := assertRLS(ctx, repo, tenant.ID, other.ID); err != nil {
 		t.Fatal(err)
 	}
+	if err := assertOutboxUpdateGrant(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertOutboxUpdateGrant(ctx context.Context, repo *Repository) error {
+	conn, err := repo.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	for _, role := range []string{"crm_mcp", "crm_api", "crm_webhook"} {
+		var ok bool
+		if err := conn.QueryRow(ctx, `
+			SELECT has_table_privilege($1, 'outbox', 'UPDATE')`, role).Scan(&ok); err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New(role + " cannot update outbox")
+		}
+	}
+	return nil
 }
 
 func assertRLS(ctx context.Context, repo *Repository, own, other uuid.UUID) error {
