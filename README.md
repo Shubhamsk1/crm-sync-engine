@@ -1,1 +1,1 @@
-# crm-sync-engine
+crm-sync-engine is an open-source multi-tenant Go service that synchronizes contacts, deals, and activities both ways across HubSpot, Salesforce, and Pipedrive, and exposes a permissioned MCP server so AI agents can read and write that data without receiving CRM credentials. The design target is 20,000 to 100,000 record changes per tenant per day, with PostgreSQL as the system of record, RabbitMQ for work distribution, and Redis for per-connection rate limits.

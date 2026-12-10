@@ -1,0 +1,36 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+
+# Go test and coverage
+*.test
+*.out
+coverage.out
+coverage.html
+profile.cov
+
+# Go workspace and vendor (dependencies are tracked via go.mod)
+vendor/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editor and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Build and local data
+/tmp/
+data/
+*.log
