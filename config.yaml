@@ -1,0 +1,5 @@
+env: local
+log_level: info
+database_url: postgres://crm:crm@127.0.0.1:5432/crm?sslmode=disable
+redis_addr: 127.0.0.1:6379
+kms_mode: local

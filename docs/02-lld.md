@@ -27,7 +27,7 @@ internal/
   dlq/                dead letters and replay
   mcpauth/            clients, scopes, confirmations, approval
   audit/              append-only writer
-  store/              pgx repositories, sqlc-generated
+  store/              pgx repositories. The foundation methods are hand-written; sqlc can generate them once the query set settles.
   crypto/             KMS envelope encryption
   observability/      OpenTelemetry and Prometheus
   faultinject/        chaos hooks, refused when CRM_SYNC_ENV=prod

@@ -2,6 +2,26 @@
 
 crm-sync-engine is a multi-tenant Go service that synchronizes contacts and deals both ways between HubSpot and Salesforce, and exposes a permissioned MCP server so an agent can read and write that data without receiving CRM credentials. PostgreSQL is the system of record and the work queue. Redis holds a per-connection rate limit. The target is 20,000 to 100,000 record changes per tenant per day. The binding constraint is the CRM's rate limit. Pipedrive, then activities, follow the first pair.
 
+## Quickstart
+
+Requires Go 1.27 and Docker.
+
+```bash
+make up
+make migrate
+make test
+CRM_SYNC_ENV=local go run ./cmd/api
+```
+
+`make up` starts Postgres, Redis, Prometheus, and Grafana. Grafana is at http://localhost:3000 (`admin` / `admin`, local only). The API listens on http://localhost:8080 and metrics on http://localhost:9090.
+
+```bash
+curl -s localhost:8080/healthz
+curl -s localhost:9090/metrics | head
+```
+
+`/readyz` returns 200 once Postgres accepts a ping. `make lint` needs [golangci-lint](https://golangci-lint.run/) v2. `make down` removes the Compose volumes.
+
 ## Architecture
 
 ```mermaid
@@ -58,7 +78,7 @@ Polling is the source of truth. A webhook is a hint to fetch one record. Workers
 
 ## MVP roadmap
 
-- [ ] Foundation: module, schema, fake CRM, Compose, CI
+- [x] Foundation: module, schema, fake CRM, Compose, CI
 - [ ] HubSpot and Salesforce connectors for contacts and deals, poll first, limiter on every HTTP call
 - [ ] Worker claim, three-way merge, email match, schema provisioning
 - [ ] MCP search and deal-stage updates with human approval, quotas, and audit
