@@ -1,91 +1,91 @@
 # High-level design
 
-crm-sync-engine is a multi-tenant synchronization engine for HubSpot, Salesforce, and Pipedrive, plus an MCP server that lets an AI agent read and write the synced data under a scope. PostgreSQL is the system of record. RabbitMQ moves work. Redis holds the shared rate-limit buckets. This document is the architecture. The low-level design, database design, and infrastructure design are linked at the end, and the decisions that this document depends on are recorded as ADRs.
+crm-sync-engine synchronizes contacts and deals between HubSpot and Salesforce, and exposes an MCP server so an agent can read and write that data under a scope. PostgreSQL is the system of record and the work queue. Redis holds the shared rate-limit buckets. Pipedrive, then activities, come after that pair works. This document is the architecture. The low-level design, the database design, and the infrastructure design are linked at the end.
 
-The binding constraint is the CRM's published rate limit, not our CPU, the broker, or the database. A tenant at the top of the target range changes 100,000 records in a day. Spread over a day that is about 1.2 records per second. A HubSpot Professional private app can accept on the order of 19 requests per second, and a batch of 100 records counts as one request. The engine's job is to turn a durable, fair, idempotent stream of changes into CRM calls that stay inside those limits, including when ten tenants show up at once and when a worker dies mid-call.
+The binding constraint is the CRM's published rate limit, not our CPU and not a message broker. A tenant at the top of the target range changes 100,000 records in a day, about 1.2 records per second. A HubSpot public OAuth app is allowed 110 requests per 10 seconds, and a batch of 100 records is one request. The engine turns a durable, fair, idempotent set of changes into CRM calls that stay inside those limits, including when one tenant is backfilling and another needs a single write.
 
 ## Problem
 
-Teams that sell through more than one CRM end up with two copies of a contact, a deal stage that moved in one system and not the other, and an agent that cannot safely touch either system because the only available credential is a raw OAuth token. Point-to-point scripts handle the happy path and then double-create a record when a request times out, or they back off so hard on a 429 that every other tenant waits behind the noisy one.
-
-This project is the reusable core for that problem, built as an open-source Go service the owner can run and put on a resume. It is not a general iPaaS. The MVP objects are contacts, deals, and activities. The MVP CRMs are HubSpot, Salesforce, and Pipedrive.
+Teams that sell through more than one CRM end up with two copies of a contact and a deal stage that moved in one system only. An agent cannot safely touch either system when the only credential on offer is a raw OAuth token. Point-to-point scripts double-create a record when a request times out, or they let one tenant's backlog occupy every worker.
 
 ## Goals
 
-- Sync those three objects both ways between the three CRMs, per tenant.
-- Survive worker crashes, provider retries, and 429/500 responses with no lost committed write and no second CRM record for the same canonical id.
-- Keep one tenant's backlog from consuming another tenant's share of workers or of a shared CRM budget.
-- Let an MCP client search contacts and submit writes that are scoped, confirmed, and audited, without ever receiving a CRM token.
-- Leave explicit seams for a throughput benchmark, a chaos test, and a later LLM mapping suggester. Those are specified in the low-level design and are not implemented in the docs-only milestone.
+- Sync contacts and deals both ways between HubSpot and Salesforce, per tenant.
+- Survive worker crashes and 429/500 responses with no lost committed write, and with one CRM record per canonical id for those two CRMs.
+- Keep one tenant's backlog from taking another tenant's claim share.
+- Let an MCP client search contacts and submit writes that are scoped, approved by a person when the client requires it, and audited. The client never receives a CRM token.
+- Leave seams for a throughput benchmark, a chaos test, and a later mapping suggester.
 
 ## Non-goals
 
-- Objects other than contact, deal, and activity.
-- A workflow builder, arbitrary field transforms beyond a small named set, or a script runtime.
-- Live read-through from MCP search to the CRM. Search reads the canonical store. Freshness is the sync lag.
-- Exactly-once execution of automations configured inside the CRM (a workflow that emails a customer when a field changes). We make our upsert converge. We do not control what the CRM does with it.
-- Multi-region active-active, or an automated region failover.
-- On-premises CRM deployments and private-link variants. MVP uses the public APIs over TLS.
-- Out-of-tree connectors. The contract lives in `internal/connector` until it has survived a release.
-- Activating an LLM-suggested mapping without a person.
-- A customer-facing UI. Operators use the admin API. Agents use MCP.
-- Field-level encryption of contact PII. The RDS volume is encrypted. Envelope encryption is reserved for OAuth tokens, which are the keys to the tenant's CRM. Field-level PII encryption would block the prefix indexes search depends on.
+- Pipedrive and activities in the first milestone. The connector order is HubSpot and Salesforce contacts and deals, then Pipedrive, then activities.
+- Salesforce Change Data Capture and Bulk API 2.0. The MVP polls REST.
+- Propagating deletes or CRM-side merges to the other system. A deletion is tombstoned locally and is not recreated.
+- A workflow builder, an expression language, or a customer-facing UI.
+- Live read-through from MCP search to the CRM. Search reads the canonical store.
+- Exactly-once execution of automations inside the CRM.
+- A message broker. Workers claim queue rows from Postgres.
+- Kubernetes as the MVP runtime. The scale-out path is a section of the infrastructure design, not the system we deploy.
+- Multi-region replication. Region loss is data loss.
+- Version vectors. The CRMs do not send causal context.
+- Field-level encryption of contact PII. Envelope encryption is for OAuth tokens. The volume is encrypted.
 
 ## Assumption set A
 
-Every number in this set of documents uses one of these assumptions, or it cites a vendor's published limit. If an assumption changes, the capacity and cost sections change with it.
+Every number uses one of these assumptions or a vendor's published limit. Open questions are listed at the end and are not filled in with guesses.
 
 | Id | Assumption |
 | --- | --- |
-| A1 | Year-1 production is 25 active tenants. The schema, the fair scheduler, and the metric labels are sized so 200 tenants do not require a redesign. |
-| A2 | A tenant in steady state produces 20,000 record mutations per day. A peak tenant, including a backfill day, produces 100,000. A mutation is one canonical record changing, however many fields moved. |
-| A3 | The stored book per tenant is 200,000 canonical records. Year 1 is 5,000,000 records. The 200-tenant design target is 40,000,000 records. |
-| A4 | MVP syncs one pair of CRM connections per tenant. One inbound mutation produces at most one outbound upsert. |
-| A5 | At most 10 tenants run at the peak rate at the same time. Aggregate steady ingest is then about 12 mutations per second. Backfill throughput is capped per connection by the rate limiter, not by this average. |
-| A6 | A new tenant may backfill 200,000 records once. HubSpot Professional at batch 100 spends 2,000 requests on that backfill, against a 625,000 request daily pool. |
-| A7 | MCP traffic peaks at 20 tool calls per second across all tenants, payloads under 32 KB, page size at most 50. This is interactive agent traffic. |
-| A8 | Webhook bodies are rejected above 256 KB. The p99 body is under 64 KB. Oversized objects are picked up by the reconciliation poll, which fetches by id. |
-| A9 | A cost month is 730 hours. The region is us-east-1, three availability zones. |
-| A10 | There is one region and no cross-region replica. Region loss is a manual restore. |
-| A11 | An MVP field mapping carries 8 fields per object. |
-| A12 | `audit_log` records MCP calls, denials, mapping changes, conflict decisions, dead letters, and connection lifecycle. It does not record a row per successful bulk apply. Volume stays under 100,000 rows per day across all tenants. |
-| A13 | Before response headers or the Salesforce Limits resource override them, each connector starts from the default profile in the rate-limit table below. |
-| A14 | The Pipedrive default daily budget assumes Growth, OAuth, and 5 seats: 30,000 × 2 × 5 = 300,000 tokens. |
-| A15 | Average canonical JSON stored on a record is 4 KB. An inbound provider payload stored for 14 days averages 2 KB. |
+| A1 | Year-1 production is 25 active tenants. The schema and the claim query are shaped so 200 tenants do not force a rewrite. |
+| A2 | Steady state is 20,000 record mutations per tenant per day. A peak day, including backfill, is 100,000. A mutation is one canonical record changing. |
+| A3 | The stored book per tenant is 200,000 records. Year 1 is 5,000,000 rows. |
+| A4 | The MVP pair is one HubSpot portal and one Salesforce org per tenant. A second connection of the same provider is rejected. |
+| A5 | At most 10 tenants run at the peak rate together. Aggregate ingest is then about 12 mutations per second. |
+| A6 | A new tenant may list 200,000 records once per CRM. HubSpot list paging uses the general request budget, not the CRM Search API. |
+| A7 | MCP traffic peaks at 20 tool calls per second across all tenants, payloads under 32 KB, page size at most 50. |
+| A8 | Webhook bodies over 256 KB are rejected. The p99 body is under 64 KB. The worker fetches the record by id. |
+| A9 | A cost month is 730 hours. The region is us-east-1. |
+| A10 | One region, one VM. Region loss is data loss. A nightly dump to S3 covers disk loss only. |
+| A11 | An MVP mapping carries 8 fields per object, including at most 2 reference fields on a deal. |
+| A12 | `audit_log` records MCP calls, denials, approvals, mapping changes, merge decisions, dead letters, and connection lifecycle. It does not record one row per successful bulk apply. Under 100,000 rows per day. |
+| A13 | Until response headers or the Salesforce Limits resource override them, HubSpot uses the public-app ceiling of 11 requests per second and Salesforce uses 10 requests per second. Pipedrive is not on the MVP path. Its ceiling, when the connector lands, starts at 40 requests per second (Lite OAuth, 80 requests per 2 seconds, per token). |
+| A14 | The Salesforce planning daily budget is 110,000 calls, the Enterprise formula for a 10-seat org (`100,000 + 10 × 1,000`) until `/limits` returns the live number. |
+| A15 | Average canonical JSON is 4 KB. |
 
 ## Requirements
 
 ### Functional
 
-1. A tenant can connect HubSpot, Salesforce, and Pipedrive with OAuth. Tokens are stored envelope-encrypted and are never returned to an MCP client or written to a log.
-2. Inbound changes arrive by webhook where the CRM has one, and by polling always. Polling is the correctness backstop, including while webhooks look healthy.
-3. Outbound changes are upserts, keyed so a retry updates the same CRM record.
-4. Each tenant has a versioned field mapping per object, with a per-field conflict policy.
-5. A failed record lands in `dead_letters` and can be replayed after the mapping or the record is fixed. Replay reuses the idempotency key.
-6. The MCP server exposes `search_contacts`, `update_deal_stage`, and `log_activity`.
-7. A write tool call with `dry_run: true` returns a diff and a confirmation id. A second call with that id commits an outbox row. There is no write path around the outbox.
-8. Every MCP allow, denial, dry-run, and commit appends to `audit_log`. The table rejects updates and deletes.
+1. A tenant connects HubSpot and Salesforce with OAuth. Tokens are envelope-encrypted and are never returned to an MCP client or written to a log.
+2. Inbound sync polls. A webhook is a hint to fetch that record now. It is not the source of truth.
+3. Before the first push, a match pass links pre-existing contacts by normalised email and leaves pre-existing deals unpushed until an operator confirms the match.
+4. Outbound state is one dirty row per connection and record. The worker pushes the latest canonical state.
+5. Each mapped field uses a three-way merge against the last synced value, or a source-of-truth owner.
+6. A failed record lands in `dead_letters` and can be replayed. Replay re-dirties the row from current state.
+7. The OAuth callback can provision the correlation field in the CRM and will not push until that field is ready.
+8. MCP exposes `search_contacts`, `update_deal_stage`, and `log_activity`. `log_activity` ships with activities, not with the first milestone. The contract is specified now.
+9. A write preview is not authorization. When the client requires human approval, an operator approves the confirmation before the commit call is accepted.
+10. Every allow, denial, preview, approval, and commit appends to `audit_log`.
 
 ### Non-functional
 
 | Quality | Target | Bound |
 | --- | --- | --- |
-| Webhook ingest availability | 99.9% of valid requests return non-5xx over 30 days | About 43 minutes of 5xx budget per month. Signature failures are 401s and are a separate counter. |
-| Webhook accept latency | p99 under 200 ms | One in-region primary commit. No CRM call on this path. Body ≤ 256 KB (A8). |
-| MCP search latency | p95 under 300 ms | Canonical store, ≤ 50 rows (A7), no CRM round trip. |
-| MCP confirm latency | p95 under 400 ms | Commits the outbox and returns. The CRM has not applied the write yet. |
-| Interactive apply lag | p95 under 120 s from confirm to CRM acceptance | The connection is under half its learned rate, and the write is priority 1. |
-| Bulk apply lag | Shaped by the CRM daily budget | A 100,000-record day is a throughput goal, not a wall-clock promise. |
-| Lost committed writes | Zero | A commit means the Postgres transaction that contains the outbox row committed. The chaos test is the gate. |
-| Duplicate CRM records per canonical id | Zero user-visible duplicates | Effectively-exactly-once upserts, defined below. |
-| RPO, committed transaction | 0 | `synchronous_commit = on`. RDS Multi-AZ replicates synchronously. |
-| RPO, region loss | Up to 24 h | Latest automated snapshot. A10. |
-| RTO, pod death | 2 min | Image already pulled, a second replica is up, PDB keeps one. |
-| RTO, AZ loss | 15 min budget | RDS Multi-AZ failover is usually 1–2 min. The budget covers DNS, pool reconnect, and Amazon MQ leader election. |
-| RTO, region loss | 24 h, manual | A10. Not automated. |
-| Tenant fairness | A quiet tenant's priority-1 outbox age stays under 120 s while another tenant backfills | Fair relay quantum plus a non-blocking limiter. The chaos suite includes this case. |
+| Webhook hint latency | p99 under 200 ms | One primary commit. No CRM call on this path. Body ≤ 256 KB (A8). |
+| MCP search latency | p95 under 300 ms | Canonical store, ≤ 50 rows, prefix of at least 2 characters (A7). |
+| MCP commit latency | p95 under 400 ms | Measured after the confirmation is approved. The human wait is outside this number. |
+| Interactive apply lag | p95 under 120 s from commit to CRM acceptance | The process is up, and the connection is under half its learned rate. |
+| Bulk apply | Shaped by the CRM budget | A 100,000-record day is a throughput goal. The capacity section has the arithmetic. |
+| Lost committed writes | Zero | A commit means the transaction that wrote the dirty row committed. |
+| Duplicate CRM records per canonical id | Zero on HubSpot and Salesforce | Correlation-id upsert. Pipedrive, when it arrives, is best-effort with detection. |
+| Tenant fairness | A quiet tenant's priority-1 dirty row is claimed within 120 s during another tenant's backfill | The claim query caps rows per tenant per batch. |
+| RPO, process crash | 0 | `synchronous_commit = on`. |
+| RPO, VM disk loss | Up to 24 h | Nightly `pg_dump` to S3 (A10). |
+| RPO, region loss | Data loss | Reconnect and re-backfill (A10). |
+| RTO, process crash | 2 min | Compose or systemd restarts the process. |
+| RTO, disk loss | 4 h | Restore the dump onto a new VM. This is an operator runbook, not an automatic failover. |
 
-Availability is a property of webhook ingest and MCP reads. Sync lag has its own SLO because a healthy engine can still be waiting on a CRM budget.
+The MVP is one VM. It does not target 99.9% availability. Providers retry webhooks, and the next poll closes a gap after a restart.
 
 ## System context
 
@@ -96,268 +96,231 @@ flowchart LR
     operator[Operator]
   end
   subgraph edge [Edge]
-    alb[Application Load Balancer]
+    http[HTTP port]
   end
   subgraph vendors [CRM APIs]
     hs[HubSpot]
     sf[Salesforce]
-    pd[Pipedrive]
   end
-  subgraph compute [EKS workloads]
+  subgraph compute [Processes]
     wh[webhook-ingress]
     api[api]
     mcp[mcp-server]
-    relay[outbox-relay]
     worker[worker]
   end
   subgraph stores [State]
     pg[(PostgreSQL)]
     redis[(Redis)]
-    mq[[RabbitMQ]]
   end
-  agent --> alb
-  operator --> alb
-  alb --> mcp
-  alb --> api
-  alb --> wh
-  hs --> alb
-  pd --> alb
+  agent --> http
+  operator --> http
+  http --> mcp
+  http --> api
+  http --> wh
+  hs --> http
   wh --> pg
   api --> pg
   mcp --> pg
-  relay --> pg
-  relay --> mq
-  mq --> worker
-  worker --> redis
   worker --> pg
+  worker --> redis
   worker --> hs
   worker --> sf
-  worker --> pd
-  sf --> worker
 ```
 
-HubSpot and Pipedrive push webhooks to `webhook-ingress`. Salesforce Change Data Capture is a stream the worker pulls, so that arrow points at the worker. All three receive upserts from the worker. The admin API serves operators: OAuth callbacks, mappings, backfill, pause, replay, MCP client provisioning. The MCP server is a separate deployment so a surge of agent traffic cannot starve webhook accept.
+Pipedrive is the same shape when that connector is added. It is not in the MVP diagram because it is not in the MVP deploy.
 
-One container image, `crm-sync-engine`, built from `github.com/Shubhamsk1/crm-sync-engine`. Processes are `api`, `webhook-ingress`, `worker`, `outbox-relay`, `mcp`, `migrate`, and `retention`.
+One image, `crm-sync-engine`, module `github.com/Shubhamsk1/crm-sync-engine`. Processes are `api`, `webhook-ingress`, `worker`, `mcp`, `migrate`, and `retention`. There is no relay process and no broker.
 
 ## Components
 
 | Component | Responsibility |
 | --- | --- |
-| `webhook-ingress` | Verify the provider signature, insert the idempotency key, `inbound_events`, and an outbox row, return 200. No CRM call and no mapping logic. |
-| `api` | Operator authentication, OAuth connect and refresh setup, mapping versions, backfill jobs, pause, dead-letter replay, MCP client creation. |
-| `mcp-server` | MCP over stdio and streamable HTTP. Scope checks, dry-run confirmations, audit, outbox insert. Reads the canonical store. |
-| `outbox-relay` | Single active leader. Deficit round-robin across tenants. Publishes identifier-only messages to RabbitMQ. |
-| `worker` | Apply inbound events, batch and upsert outbound records, poll, run Salesforce CDC, penalize the limiter, write dead letters. |
-| PostgreSQL | Tenants, connections, credentials, mappings, canonical records, cursors, outbox, idempotency, dead letters, audit, MCP authz state. |
-| RabbitMQ | Durable shard queues and TTL delay queues. Disposable relative to Postgres: a lost message is replayed from the outbox. |
-| Redis | Token bucket, daily budget mirror, in-flight leases, and the per-connection pause flag. Disposable. A cold bucket restarts at the start fraction. |
+| `webhook-ingress` | Resolve the connection, dedupe the delivery, store a fetch hint, return 200. No CRM call. |
+| `api` | Operator auth, OAuth, schema provisioning, mappings, match confirmation, backfill, replay, MCP clients, approval of write previews. |
+| `mcp-server` | Streamable HTTP and local stdio. Scope checks, previews, approval enforcement, quotas, audit. Reads Postgres. |
+| `worker` | Poll, fetch hints, merge, claim dirty rows fairly, call the CRM, complete or reschedule the row. |
+| PostgreSQL | Tenants, connections, credentials, mappings, canonical records, the dirty set, idempotency, dead letters, audit, MCP authz. |
+| Redis | Rate-limit buckets only. Disposable. A missing key reseeds at the start fraction. |
 
-Canonical data and credentials never travel on the broker. An AMQP message carries `tenant_id`, `connection_id`, `outbox_id`, `outbox_created_at`, `op`, and `attempt`. `outbox_created_at` keeps the worker's update on one monthly partition. The worker loads field values from Postgres inside the VPC. That keeps contact PII in the database we already encrypt and back up, and it means a republish cannot deliver a stale field map: the worker always reads the latest committed state, then the idempotency key decides whether the CRM call is still needed.
+A queue row stores ids, a state version, and schedule fields. It does not store contact fields. The worker reads the canonical row at claim time and pushes that. A stale in-memory copy cannot exist, because nothing is copied onto a bus.
 
 ## Data flow
 
-### Inbound, CRM to engine
+### Inbound
 
 ```mermaid
 flowchart TD
-  src[Webhook or poll page or CDC event]
-  verify[Verify signature or stream auth]
-  dedupe[Insert idempotency key]
-  save[Insert inbound_events and outbox row]
-  http[Return 200 or advance the poll cursor]
-  pub[Relay publishes an identifier message]
-  apply[Worker merges fields and commits]
-  out[Outbox row for the other CRM]
-  src --> verify --> dedupe --> save --> http
-  save --> pub --> apply --> out
+  poll[Poll page or webhook hint]
+  fetch[Fetch the record through the limiter]
+  merge[Three-way merge per field]
+  save[Commit canonical state and dirty rows]
+  poll --> fetch --> merge --> save
 ```
 
-The HTTP response is sent after the Postgres commit and before any fan-out. A duplicate delivery hits the unique idempotency key, returns 200, and writes nothing else. Providers retry when they see a non-2xx, which is what we want if the commit failed.
+The poll is the source of truth. A webhook inserts one `outbox` row with `op = fetch` and returns 200 after that commit. The worker then performs the same fetch and merge as a poll of one record. Duplicate deliveries hit `idempotency_keys` and write nothing else.
 
-Polling and CDC enter the same `inbound_events` table. They do not have a separate apply path. The poll cursor moves in the same transaction as the page's inserts, so a crash re-reads the page and the idempotency keys drop the duplicates.
-
-### Outbound, engine to CRM
+### Outbound
 
 ```mermaid
 flowchart TD
-  row[Pending outbox row]
-  fair[Relay takes that tenant share]
-  q[Shard queue]
-  lim[Acquire Redis tokens and in-flight lease]
-  up[Connector BatchUpsert]
-  ok[Mark outbox applied and ack]
-  delay[Publish to a TTL delay queue and ack]
-  dead[Insert dead_letters and ack]
-  row --> fair --> q --> lim
-  lim -->|tokens granted| up
-  lim -->|denied or paused| delay
-  up -->|success| ok
-  up -->|rate limit or 5xx| delay
-  up -->|validation or auth failed| dead
+  dirty[One dirty row per connection and record]
+  claim[Worker claims a fair batch with SKIP LOCKED]
+  lim[Acquire Redis tokens]
+  up[Upsert by correlation id]
+  done[Delete the row if the state version is unchanged]
+  park[Set available_at and return the row to pending]
+  dead[Insert dead_letters]
+  dirty --> claim --> lim
+  lim -->|granted| up
+  lim -->|denied or Redis down| park
+  up -->|success and version matches| done
+  up -->|version moved| park
+  up -->|retryable| park
+  up -->|permanent| dead
 ```
 
-The worker does not sleep on a rate limit and does not nack-requeue. Both of those would leave the tenant's message at the head of a shared shard and stall everyone behind it. It publishes to a delay queue, acks the original, and the TTL dead-letters the message back onto the consistent-hash exchange with the original routing key. A daily budget exhaustion is different: the worker sets the outbox row back to `pending` with `available_at` at the provider reset and acks the broker message, so the row waits in Postgres instead of cycling through 10-minute delays all night.
+HubSpot batch upsert uses `idProperty = crm_sync_engine_id`. Salesforce sObject Collections upsert uses `Crm_Sync_Engine_Id__c` with `allOrNone = false`. A whole-batch HubSpot rejection is bisected down to the bad record. Whether HubSpot rejects the whole batch for one bad row is an open question; the bisect is correct either way.
+
+If the canonical `state_version` changes while the CRM call is in flight, the completion does not delete the row. The next claim pushes the newer state. That is the serialization B1 required: there is only one dirty row, and only one worker can hold it.
 
 ### MCP write
 
 ```mermaid
 flowchart TD
-  tool[update_deal_stage or log_activity]
-  authz[Client, tenant, tool, and field allowlist]
-  preview[dry_run true: store confirmation, append audit]
-  commit[dry_run false: check hash, commit outbox and audit]
-  same[Outbound path above]
-  tool --> authz
-  authz --> preview
-  authz --> commit --> same
+  preview[dry_run preview]
+  hold[Confirmation stored against state_version]
+  human[Operator approves]
+  commit[Commit call checks version and quota]
+  same[Outbound path]
+  preview --> hold --> human --> commit --> same
 ```
 
-Search never enters this path. `search_contacts` is a read of `records` under the same scope check, and it returns only allowlisted fields. A write omitted `dry_run` is rejected. The confirmation row stores a hash of the canonical arguments and expires after 5 minutes. The commit call has to present the same arguments.
+Search never enters this path. A client with `requires_human_approval` (the default) cannot consume its own confirmation. The approval is `POST /v1/approvals/{id}`. Dry-run is a preview.
 
 ## Delivery guarantees
 
-Three layers, with different meanings. Collapsing them into "exactly once" would be false.
+**At-least-once on the wire.** Polls overlap their watermark. Providers retry webhooks. A worker can crash after the CRM accepts a call and before it deletes the dirty row. The next claim sends the same latest state.
 
-**At-least-once on the wire.** HubSpot and Pipedrive retry webhooks. The poller overlaps its watermark. The relay can publish, crash before it marks `published_at`, and publish again. A worker can call the CRM, crash before `ack`, and receive the message again. An HTTP client can time out after the CRM has committed. None of these steps has a distributed transaction with the others.
+**Exactly-once database transition where a unique key exists.** Webhook ingest inserts `idempotency_keys` in the same transaction as the fetch hint. The dirty row is unique on `(connection_id, record_id, op)`. Two appliers cannot both commit a merge of the same inbound event: `inbound_events.applied_at` is flipped from null in the merge transaction.
 
-**Exactly-once database transition, conditional on a Postgres unique key.** The inbound path inserts `idempotency_keys` in the same transaction as `inbound_events` and the outbox row. A retry conflicts and performs no second write. The apply path flips `inbound_events.applied_at` from null in the same transaction as the canonical write and the outbound outbox row. Two appliers cannot both observe a null and both commit. The MCP confirm consumes `mcp_confirmations` in the same transaction as the field update, the outbox row, and the audit row.
+**Effectively-exactly-once on HubSpot and Salesforce.** We upsert by the correlation id we provisioned. A repeated call converges to one CRM record. We do not send an idempotency key to the CRM. None of these APIs accept one. The dedupe is the single dirty row plus that correlation field.
 
-**Effectively-exactly-once CRM side effect.** A repeated call converges to one CRM record. The engine never blind-creates on a retry.
+**Pipedrive, when that connector is built, is best-effort with detection.** Search-then-create races, and the search index can lag a write (open question). The connector inserts a create-intent row before POST and does not POST again until a delayed search shows the correlation id is absent. A nightly check reports duplicate correlation ids. The product claim for Pipedrive is not "zero duplicates."
 
-- HubSpot batch upsert uses `idProperty = crm_sync_engine_id`, a unique custom property equal to our `records.id`.
-- Salesforce upsert uses the external id field `Crm_Sync_Engine_Id__c`.
-- Pipedrive API v2 has no batch upsert and no external-id upsert. The connector searches by the custom field `crm_sync_engine_id` and then PATCHes. If the previous response was lost, the search finds the row the first call created. `record_links.external_id` is written only after a response, and a missing link plus a found search result heals it.
+CRM-side automations that send mail are outside the guarantee.
 
-The idempotency key for an outbound upsert is `up:{connection_id}:{object}:{record_id}:{vector_digest}`. A retry of the same decision reuses it. A newer field change has a new vector digest and is a new upsert, which is what we want.
+## Rate limits
 
-What this does not cover: a CRM workflow that sends mail, or a round-trip that echoes our write back as a new change. Echo suppression is in the low-level design. CRM-side automations are outside the guarantee and are called out as a non-goal so a tenant does not configure a "send email on every write" workflow against a field we touch.
+Figures checked against vendor docs in December 2026, except the open questions below. The live rate follows headers and the Salesforce Limits resource. The ceiling below is the hard maximum the bucket will not be configured above. AIMD moves between a floor and that ceiling. Every connector HTTP call goes through `Acquire`, including poll, fetch, search, schema provisioning, token refresh, and the Limits read. Search endpoints use a separate bucket.
 
-## Rate limits we design against
+| CRM | What we use in the MVP | Ceiling we configure | Separate bucket |
+| --- | --- | --- | --- |
+| HubSpot public OAuth app | 110 requests / 10 s per installed account. Batch upsert of 100 counts as 1. | 11 requests/s, capacity 11 | CRM Search API, 5 requests/s, 10,000 results per query. Backfill does not use it. |
+| Salesforce REST | Collections of 200 with `allOrNone=false`. Daily allocation from `/limits`. Planning value A14. | 10 requests/s, capacity 10, in-flight 10 | None in the MVP. Query is on the main bucket. |
+| Pipedrive, later | Per token, per 2 s. Lite OAuth is 80 per 2 s. Daily budget is endpoint token cost, not request count. | 40 requests/s until the plan is known. Per connection, because the token is per user. | Search, 10 requests per 2 s. Cost is a token weight, not 1. |
 
-Figures below are the vendors' published limits, checked against their docs in December 2026. The engine does not hard-code a tenant's plan. It starts from assumption A13 and then follows `Retry-After`, rate-limit headers, and the Salesforce Limits resource. AIMD moves the live rate between a floor and that ceiling. The algorithm is in the low-level design.
+Private-app HubSpot limits (100 or 190 per 10 seconds, and the daily pools of 250,000 and up) apply to private apps. This product connects with OAuth, so those numbers are not the ceiling.
 
-| CRM | Burst | Daily | Batch | Subscribe |
-| --- | --- | --- | --- | --- |
-| HubSpot private app, Free or Starter | 100 requests / 10 s per app | 250,000 requests / account | 100 records, counted as 1 request | HTTPS webhook, signature v3 |
-| HubSpot private app, Professional or Enterprise | 190 / 10 s | 625,000 or 1,000,000 | 100 | HTTPS webhook, signature v3 |
-| HubSpot public OAuth app | 110 / 10 s per installed account | Shared differently from private apps | 100 | HTTPS webhook, signature v3 |
-| Salesforce production REST | 25 concurrent calls that last 20 s or longer | 100,000 + per-license allocation. A13 uses 110,000 for a 10-seat Enterprise org | sObject Collections, 200 records | CDC stream on the worker, else poll |
-| Salesforce Bulk API 2.0 | Async jobs | 150,000,000 records / 24 h, 15,000 batches / 24 h, shared with Bulk v1 | Up to 10,000 records per ingest chunk | Used for backfill only |
-| Pipedrive | Per token, rolling 2 s window. OAuth: 80 / 160 / 400 / 480 by plan Lite through Ultimate. API tokens are a quarter of that. Search is 10 / 2 s | 30,000 × plan multiplier × seats. Multipliers 1, 2, 5, 7 | No v2 batch upsert. `MaxBatchSize = 1` | HTTPS webhook with the basic-auth secret we set at subscribe time |
+The start rate is 30% of the ceiling. Additive increase is 5% of the ceiling, at most once per 30 seconds with no applied decrease. A 429 halves the rate at most once per provider window. Further 429s for requests that were issued before that decrease are ignored. The floor is the greater of 0.5 requests per second and 5% of the ceiling. A daily exhaustion sets `available_at` to the provider reset and does not dead-letter the row.
 
-HubSpot returns `429` with `policyName` of `SECONDLY` or `DAILY`, and can return `423` while a large upsert is in progress. Their object docs say a `423` should be followed by at least 2 seconds of delay. Pipedrive's `x-ratelimit-reset` is the remainder of the 2-second burst window, not a Unix timestamp. Salesforce daily exhaustion comes back as `REQUEST_LIMIT_EXCEEDED`. The connector maps all of these onto one typed error, `KindRateLimited`, with `RetryAfter` and `DailyExhausted` set explicitly so the worker does not guess from a status code.
-
-Default numeric profile (A13), also the hard ceiling the bucket will not be configured above:
-
-| CRM | max rate | burst capacity | max in flight | batch |
-| --- | --- | --- | --- | --- |
-| HubSpot | 19 per second | 19 | 8 | 100 |
-| Salesforce REST | 10 per second | 10 | 10 | 200 |
-| Pipedrive | 80 per second | 80 | 4 | 1 |
-
-The start rate is 30% of max. Additive increase is 5% of max, once per 30 seconds with no 429. A 429 halves the rate, down to a floor of the greater of 0.5 requests per second and 5% of max. A daily exhaustion parks the connection until the provider reset and does not burn the dead-letter attempt counter.
+Redis is consulted only by connector HTTP. Webhook accept, the merge of a payload we already have, and MCP search do not touch Redis. If Redis is down, every tenant's outbound rows park with `available_at = now() + 30s`. Inbound merge of an already fetched payload continues. That is the blast radius: all outbound pauses together, and inbound catch-up from data we already stored does not.
 
 ## Failure modes
 
 | Failure | What the engine does | What the tenant sees |
 | --- | --- | --- |
-| Bad webhook signature | 401, nothing stored | The provider may retry. Reconciliation poll closes a real gap. |
-| Duplicate webhook or overlapping poll | Unique key conflict, 200, no second write | Nothing |
-| Worker killed after the CRM accepted and before commit | Redelivery runs the same upsert | One CRM record. `applied_at` lands on the retry. |
-| Worker killed before the CRM call | Redelivery | Lag only |
-| Redis unavailable | Acquire fails closed. No local token grants. | Sync pauses. MCP reads continue. A page fires. On return, a missing key reseeds at the start fraction. |
-| RabbitMQ unavailable | Relay leaves rows `pending`. Ingress still commits. | Lag. When the broker returns, the relay drains. Rows stuck in `published` with no outcome for 60 minutes are set back to `pending`. |
-| Postgres primary unavailable | Webhook returns 500 so the provider retries. MCP and api fail readiness. | Outage until Multi-AZ failover. Committed rows are intact. |
-| Burst 429 or HubSpot 423 | AIMD decrease, delay queue, pause flag so the relay stops adding to the pile | That connection slows down. Other tenants keep their quantum. |
-| Daily budget exhausted | `available_at` set to the reset time, status back to `pending` | That connection waits until the provider window resets. No dead letter. |
-| 401 after a refresh attempt | Connection status `degraded`, record dead-lettered with reason `auth` | Operator reconnects OAuth. Replay resumes the row. |
-| Validation 400 or 422 | Dead letter immediately, attempt counter not relevant | That record waits for a mapping fix and a replay. The rest of the batch is per-record: the connector returns per-item results. |
-| One tenant backfills hundreds of thousands of rows | Deficit round-robin caps publishes per tick. The pause flag stops a rate-limited tenant from refilling the shard. | Other tenants' interactive writes stay inside the lag SLO. |
-| Stolen MCP bearer token | Scope still applies. Writes still require a fresh confirmation. Audit shows the client id. | Disable the client. The database stores a hash of the token. |
-| Handler forgets the tenant predicate | `crm_mcp` and `crm_api` are under row-level security and see zero rows | The call fails closed. |
-| Region loss | Restore the latest snapshot into a new stack | Data newer than the last snapshot is gone. RPO up to 24 h. |
+| Bad webhook signature | 401, nothing stored | The next poll fetches the change. |
+| Duplicate webhook | Unique key conflict, 200 | Nothing |
+| Worker killed after the CRM accepted and before the row was cleared | Lease expires, another claim pushes the latest state | One CRM record on HubSpot or Salesforce |
+| Two edits of one record | One dirty row, one claim | The latest canonical state is what gets pushed |
+| Redis unavailable | Outbound `available_at` moves 30 s out. No HTTP calls. | Outbound pauses for every tenant. MCP search and webhook accept keep working. |
+| Postgres unavailable | Webhook returns 500 so the provider retries. | Outage until the process can write again. |
+| Burst 429 | One AIMD decrease per window, row parked at `Retry-After` | That connection slows. Other connections keep their buckets and their claim share. |
+| Daily budget exhausted | `available_at` at the reset time | That connection waits. No dead letter. |
+| 401 after one refresh | Connection `degraded`, row dead-lettered as `auth` | Operator reconnects OAuth. |
+| Validation error | Dead letter, including a field name when one field is the cause | Replay after the mapping is fixed. |
+| One tenant backfills | The claim takes at most `quantum` of that tenant's rows per batch | Other tenants' priority-1 rows stay inside the lag target. |
+| Stolen MCP token | Scope, quota, and human approval still apply | Disable the client. Only the token hash is stored. |
+| Forgotten tenant predicate on the MCP role | RLS returns zero rows | The call fails closed. |
+| VM disk loss | Restore the latest S3 dump | Up to 24 h of writes are gone. |
+| Region loss | No replica | Data loss. Reconnect and re-backfill. |
 
 ## Scaling
 
-Scale-out follows the bottleneck, which is per-connection CRM budget.
+At A5 the primary handles on the order of tens of transactions per second. The claim query is a lateral read of the pending index, not a broker.
 
-- Workers scale with KEDA on the sum of ready messages across `crm.sync.shard.*`. Minimum 2, maximum 16. Past the point where every active connection is limited, more workers only add Redis and Postgres chatter.
-- The relay is a single active leader behind a Postgres advisory lock, with a second replica for failover. One leader publishing the design quantum is enough for the year-1 rate and for a single-connection backfill at the HubSpot ceiling. A second leader would double-spend deficit counters.
-- `webhook-ingress`, `api`, and `mcp-server` scale on CPU. Minimum 2, maximum 6.
-- Postgres scales vertically first, from `db.r6g.large` upward. A read replica is not in the MVP. Search reads the primary, which A7 keeps cheap, and it avoids a replica lag window right after a confirm.
-- Redis holds a few hundred small hashes. It scales vertically. The limiter always talks to the primary endpoint.
-- RabbitMQ starts at 32 shards. Add shards only when a shard stays deep while the limiter is not pausing the tenants on it. Consistent-hash moves some tenants when the set changes. Idempotent upserts make that move safe. In-flight delay messages carry the tenant routing key and land on whatever shard the new map assigns.
+Workers scale by running more than one process against the same database. Each claim uses `FOR UPDATE SKIP LOCKED`, so they do not take the same row. Fairness is in that query: each ready tenant contributes at most `quantum` rows (50) to a batch, and a connection with `max_inflight` rows already leased is skipped. The rotation cursor that decides which tenant is first lives in the worker's memory. Losing it on restart is harmless.
 
-The 200-tenant design target does not imply 200-tenant hardware on day one. It means we do not pick a mechanism, such as one queue per tenant per object, that we would have to throw away at that point.
+The scale-out path, when a single VM is no longer enough, is in the infrastructure design: managed Postgres, managed Redis, and more worker tasks. A broker becomes worth considering only when one primary cannot sustain the claim rate, which is orders of magnitude above this target. The ADR on the work queue states that threshold.
 
-## Security model
+## Security
 
-Tenants share a database and a broker. Isolation is in the data model and the database roles, not in separate clusters.
-
-- Every tenant-owned row carries `tenant_id`. `crm_mcp` and `crm_api` have row-level security forced. They only see rows matching `app.tenant_id`, which the handler sets with `SET LOCAL` after authentication. `crm_worker`, `crm_relay`, `crm_webhook`, and `crm_retention` bypass RLS because they legitimately scan across tenants. The cross-tenant statements are listed in the database design, and an integration test greps for anything else.
-- OAuth access and refresh tokens use envelope encryption. A KMS CMK wraps a per-row data key. AES-256-GCM encrypts the token. Workers decrypt in memory, cache until a minute before expiry, and never place the plaintext in the outbox, the broker, a trace, or a tool result. Refresh uses a Postgres advisory lock per connection so two workers cannot rotate the same Salesforce refresh token.
-- Webhook routes are unauthenticated at the edge and authenticated by signature. HubSpot uses signature v3 and a 5-minute timestamp skew. Pipedrive uses the basic-auth password we generated at subscribe time, compared in constant time. The connection id in the URL is a UUID, which is not a secret. Salesforce has no anonymous webhook route.
-- MCP HTTP uses a bearer token. We store only its SHA-256 hash. The client is bound to one tenant. stdio is for local development: the same authz code reads `CRM_SYNC_MCP_TOKEN`. Stdio is not deployed in the cluster.
-- Write tools require a field allowlist. A field outside the list rejects the whole call. There is no partial write.
-- `audit_log` is append-only by grant and by trigger.
-- Logs go through a scrubber that drops `Authorization`, token JSON, and the credential columns.
-- Network: the load balancer is the only public ingress. RDS, ElastiCache, and Amazon MQ sit in private subnets. Metrics are scraped inside the cluster, not published on the load balancer.
-
-Admin API authentication is a single operator in year 1, stored as a hashed token in `operators`. That is a deliberate MVP limit. MCP clients are the tenant-scoped principals. A stolen operator token is full access, so it lives in Secrets Manager, is long and random, and every admin call is audited with `actor_type = operator`.
+- MCP sessions set `app.tenant_id` from the client row. `crm_mcp` has row-level security on tenant tables, including connections, credentials, cursors, jobs, and idempotency keys. A missing setting yields zero rows. `crm_api` is the operator role and is not a tenant-isolation boundary.
+- `crm_worker` and `crm_webhook` bypass RLS. The webhook bypass exists for one lookup: resolve HubSpot `portalId` or the Salesforce org id to a connection. The worker bypass exists for the cross-tenant claim. Both are listed in the database design.
+- OAuth tokens use a KMS data key and AES-256-GCM. Refresh takes a Postgres advisory lock per connection.
+- HubSpot webhooks are one app-level URL. Signature v3, 5-minute skew. The connection is resolved from `portalId`, which is unique across tenants. Pipedrive, later, uses the basic-auth secret stored at subscribe time.
+- MCP bearer tokens are stored as SHA-256 hashes, with `expires_at` and `last_used_at`.
+- `audit_log` rejects UPDATE, DELETE, and TRUNCATE for application roles. A table owner can still disable the trigger. The log is append-only to application roles. It is not tamper-proof.
+- Logs pass through a scrubber that drops `Authorization` and credential columns.
 
 ## Capacity
 
-Year-1 volumes, from A1–A5, A11, A12, and A15.
+Year 1, from A1, A2, A3, A11, and A15.
 
-| Item | Derivation | Year-1 figure |
+| Item | Derivation | Figure |
 | --- | --- | --- |
-| Inbound mutations | 25 tenants × 20,000 / day | 500,000 / day, about 6 / s average |
+| Steady ingest | 25 × 20,000 / day | 500,000 / day, about 6 / s |
 | Peak overlap | 10 × 100,000 / 86,400 | about 12 / s |
 | Stored records | 25 × 200,000 | 5,000,000 rows, about 20 GB at 4 KB |
-| Record links | 2 connections | 10,000,000 rows |
-| Field state | 8 fields | 40,000,000 rows, about 10 GB at 250 bytes |
-| Inbound payload retention | 14 days × 500,000 × 2 KB | about 14 GB |
-| Outbox retention | 14 days, identifier payload about 1 KB | about 7 GB |
-| Broker | identifier messages, low hundreds per second even during one backfill | far under an `mq.m5.large` cluster |
-| Redis | one hash, one daily hash, one zset per connection | under 10 MB at 200 tenants |
-| MCP | A7 | 20 requests / s peak |
+| Field state | 8 fields | 40,000,000 rows, about 10 GB |
+| Dirty rows | One per connection per changed record, deleted on success | The backlog is the unsent set, not a history |
+| Redis | A handful of keys per connection | Under 10 MB at 200 tenants |
 
-Disk for year 1, including indexes at roughly 1× the heap, fits in 200 GB with room. gp3 storage autoscaling is capped at 1 TB so the 200-tenant book (40,000,000 records × 4 KB is 160 GB of heap before indexes) has a place to grow without a new design. The small-deployment cost in the infrastructure doc uses the 200 GB starting allocation, not the 1 TB cap.
+HubSpot backfill of 200,000 records, list paging, 100 per request, start rate 3.3 requests/s: 2,000 requests, about 10 minutes. The same arithmetic at the 11 requests/s ceiling is about 3 minutes, and only if every batch is full. The CRM Search API is not on this path, so its 5 requests/s cap and its 10,000-result cap do not bound the backfill. Matching joins the two sides in Postgres on normalised email.
 
-A HubSpot backfill of 200,000 records at the starting rate (30% of 19 rps, batch 100) is about 570 records per second and finishes in a few minutes, provided the daily pool has 2,000 requests. The limiter, not the database, decides that duration. Salesforce backfill goes through Bulk API 2.0 so it does not spend the daily REST allocation 200 records at a time.
+Salesforce backfill reads use SOQL pages (2,000 rows is the usual page). 200,000 rows is 100 queries. Writes use Collections of 200, so 1,000 calls. At 3 requests/s that is about 6 minutes, against a planning daily pool of 110,000 (A14).
 
-## The 5× story, the chaos bar, and the mapping eval
+## Benchmark, chaos, and the mapping eval
 
 These are acceptance targets for later harnesses. Nothing here is a measured result.
 
-**Benchmark.** On a CRM that meters requests and accepts batches of at least 20, records per second with the batcher on must be at least 5× the single-record configuration, at the same learned request rate, against the fake CRM. The fake is configured with that CRM's published limit. The factor is 5 rather than the theoretical batch size because a 200 ms flush does not always fill a batch, and because HubSpot will return `423` if we stream huge upserts with no gap. Pipedrive's batch size is 1, so its gain comes only from coalescing several edits of one record into one PATCH. The 5× bar does not apply to Pipedrive. The harness reports the three CRMs separately.
+**Benchmark.** On a fake CRM that meters requests and accepts batches of at least 20, records per second with batching must be at least 5× the single-record configuration at the same learned request rate. The factor is 5 rather than the theoretical batch size because batches are not always full. Pipedrive's batch size is 1, so the bar does not apply to it. The read path and the write path are reported separately.
 
-**Chaos.** Kill a worker after the fake CRM has recorded the upsert and before ack: one CRM record per correlation id, one applied outbox row. Inject 429s: the rate gauge drops, no rate-limit row is dead-lettered, every outbox row eventually applies, no duplicate correlation id. Inject 500s: retries then success or a dead letter, and a replay completes. Run a backfill for tenant A beside an interactive write for tenant B: B's priority-1 age stays under 120 seconds.
+**Chaos.** Kill a worker after the fake CRM has recorded the upsert and before the dirty row is cleared: one CRM record per correlation id, and the row completes on the next claim. Inject 429s: the rate halves at most once per window, no rate-limit dead letter, every dirty row eventually completes. Run a backfill for tenant A beside a priority-1 row for tenant B: B is claimed within 120 seconds.
 
-**Mapping suggester.** A `Suggester` interface proposes a mapping document. It cannot set `field_mappings` active. An eval set of gold field pairs scores precision, recall, and owner accuracy. The suggestion is shown to an operator only after precision on the held-out set is at least 0.9. The default build has no suggester wired in.
+**Mapping suggester.** A `Suggester` may propose an inactive mapping. It cannot activate one. Held-out precision of at least 0.9 is required before the suggestion is shown to an operator. The default build has no suggester.
 
-The interfaces, the fault-injection hooks, and the eval layout are in the low-level design. The hooks refuse to start when `CRM_SYNC_ENV=prod`.
+Fault injection refuses to start when `CRM_SYNC_ENV=prod`.
 
 ## Trade-offs
 
-The long form is the ADR set. The short form:
+The ADRs hold the reasoning. In short:
 
-- Postgres transactional outbox, not Debezium. The outbox row commits with the business write, and the broker stays disposable. We accept a relay to operate and we avoid a second pipeline that can lag or drop.
-- RabbitMQ with a consistent-hash exchange and a fair relay, not Kafka and not one queue per tenant. Our ordering unit is the record, enforced with idempotency, not a partition log. Thirty-two queues stay stable at 200 tenants. Fairness is applied at publish time, where the relay can see every tenant's backlog.
-- Redis for the bucket, shared by every worker, fail-closed when Redis is down. An in-process bucket would let N replicas multiply the tenant's rate by N.
-- Per-field version vectors, with source-of-truth as a per-field policy. A single `updated_at` loses concurrent edits and cannot express "email is owned by HubSpot, stage is owned by Salesforce."
-- MCP on the official Go SDK, stdio for local use and streamable HTTP in the cluster, with confirm-before-write and tokens that never leave the worker.
+- The dirty row commits with the canonical change. There is no second log.
+- Workers claim that row from Postgres. Fairness is a predicate on the claim, which is where a shared broker queue failed for this owner before: one tenant filled the buffer and everyone else waited.
+- Redis runs AIMD for the CRM budget, with decrease limited to once per window, and it is allowed to pause every tenant's outbound calls together.
+- Conflicts are a three-way merge against the last synced field value. Source-of-truth is available per field.
+- MCP previews do not authorize the write. A person approves, and the approval is bound to the record version.
 
-Amazon MQ for RabbitMQ is the broker in AWS because the consistent-hash plugin is on its supported list, the delay path uses TTL and a dead-letter exchange (the delayed-message plugin is not available there, and we do not need it), and a 3-node `mq.m5.large` cluster is the smallest production-shaped broker that survives an AZ event. The infrastructure doc has the cost and the single-node alternative.
+## Open questions
+
+These are unresolved on purpose. Implementation must not invent an answer silently.
+
+1. **Pipedrive search lag.** How long after a successful POST the search index is guaranteed to return the new row is STILL UNVERIFIED. The create-intent path waits and retries the search. The wait needs a measured bound before that connector is called done.
+2. **HubSpot batch rejection shape.** Whether one invalid row rejects the entire batch upsert call is STILL UNVERIFIED. The worker bisects on a whole-batch 400 either way.
+3. **Pipedrive change attribution.** The webhook field names for the acting user and the change source are STILL UNVERIFIED. Needed only for the Pipedrive milestone, for echo suppression.
+4. **Activity external ids.** Whether HubSpot engagements, Salesforce Task or Event, and Pipedrive activities accept a unique custom id suitable for upsert is STILL UNVERIFIED. Activities are not in the MVP.
+5. **Public-app HubSpot daily pool.** The burst limit of 110 per 10 seconds is the published OAuth figure. A single daily integer for public apps is STILL UNVERIFIED. The worker treats a `DAILY` 429 as exhaustion and parks until the reset the response describes.
+
+The Go SDK's streamable HTTP handler and protocol 2026-07-28 were checked against the module docs on 10 Dec 2026. The MCP milestone pins the module version in `go.mod` rather than trusting that note alone.
 
 ## Document map
 
-- [Low-level design](02-lld.md) — packages, contracts, algorithms, sequences.
-- [Database design](03-database-design.md) — schema, indexes, retention, Redis keys.
-- [Infrastructure design](04-infra-design.md) — runtime, delivery, observability, cost, recovery.
-- [ADR 0001](adr/0001-postgres-transactional-outbox.md) — outbox versus change data capture.
-- [ADR 0002](adr/0002-rabbitmq-consistent-hash-and-fair-relay.md) — broker and partitioning.
-- [ADR 0003](adr/0003-redis-adaptive-rate-limiter.md) — shared limiter.
-- [ADR 0004](adr/0004-per-field-conflict-resolution.md) — conflicts.
+- [Low-level design](02-lld.md)
+- [Database design](03-database-design.md)
+- [Infrastructure design](04-infra-design.md)
+- [ADR 0001](adr/0001-postgres-transactional-outbox.md) — the dirty row commits with the change.
+- [ADR 0002](adr/0002-postgres-work-queue.md) — Postgres as the queue.
+- [ADR 0003](adr/0003-redis-adaptive-rate-limiter.md) — AIMD, and what Redis is allowed to stop.
+- [ADR 0004](adr/0004-three-way-field-merge.md) — conflicts.
 - [ADR 0005](adr/0005-mcp-transport-and-write-safety.md) — MCP.

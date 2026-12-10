@@ -1,30 +1,29 @@
-# ADR 0001: Postgres transactional outbox
+# ADR 0001: The dirty row commits with the change
 
 - Status: accepted
 - Date: 2026-12-10
 
 ## Context
 
-A sync write has two effects that must not diverge. The canonical row in Postgres has to change, and a CRM upsert has to be requested. Those two stores do not share a transaction. The failure we refuse is the one where we commit the canonical change and then lose the request, or send the request and then lose the record of it.
+A sync decision has two effects that must not diverge. The canonical row changes, and a specific CRM connection must be pushed the new state. Those effects used to be described as "a database write plus a message." At this volume the message is unnecessary. What must be atomic is the decision that a connection is dirty.
 
-Two shapes are on the table. A transactional outbox inserts the request in the same Postgres transaction as the canonical change, and a relay publishes it. Change data capture reads the Postgres WAL with something like Debezium and publishes whatever committed.
+Change data capture was the alternative that avoids writing that decision explicitly: read the WAL and derive the push. That adds a connector, a slot, and a second pipeline that can lag until it threatens the primary. At about 500,000 mutations a day (assumption A2 times A1) the WAL volume does not pay for that.
 
 ## Decision
 
-The engine uses a transactional outbox. The table is `outbox`. The relay is a separate process, `outbox-relay`, and it is the only publisher. The broker message carries identifiers, including `outbox_created_at` and `outbox_id`. The worker loads field values from Postgres at send time.
+The outbox is a dirty set in Postgres. The merge transaction updates canonical state and upserts one `outbox` row per destination connection, unique on `(connection_id, record_id, op)`. The row stores ids and the canonical `state_version`. It does not store field values. The worker reads the canonical row when it claims the dirty row and pushes that state.
 
-Inbound webhooks use the same table. The provider gets a 200 only after the outbox row has committed.
+Webhook accept uses the same table. The provider gets a 200 only after the fetch-hint row has committed.
+
+There is no broker publish step. ADR 0002 records why.
 
 ## Consequences
 
-- A committed canonical change has a committed request. Crash recovery is "read `outbox`," which is a table we control.
-- The relay is a component we operate. It holds a short transaction across a publisher confirm, never across a CRM call. One replica is the leader, via a Postgres advisory lock.
-- Publishing is at-least-once. The idempotency key and the CRM upsert make the duplicate converge. That split is described in the high-level design and is not restated as exactly-once.
-- The broker is disposable. A lost queue is repaired by moving `published` rows with no outcome back to `pending` after 60 minutes.
-- Payloads on the broker stay free of contact fields, because the outbox row is an identifier and the worker reads the database.
+- A committed canonical change has a committed push decision. Recovery is "read `outbox`."
+- A second edit of the same record updates the same row. Workers cannot push two versions of it at once.
+- Completion deletes the row only when `state_version` is still the version that was claimed. Otherwise the row stays and the next claim sends the newer state.
+- Publishing is not a concept. The remaining at-least-once behavior is the CRM HTTP call itself, covered by the correlation-id upsert on HubSpot and Salesforce.
 
 ## Alternatives
 
-Change data capture was the serious alternative. It removes the relay and publishes every committed row. We would still need a relay-shaped consumer to decide which row changes are CRM upserts, and we would operate a connector, a schema registry or its absence, and a lag that can fall behind the WAL slot until the slot threatens the primary. At 500,000 mutations a day (assumption A2 times A1) the WAL volume does not justify that operational surface. CDC becomes attractive if some other system needs a general feed of our tables. Nothing in the MVP does.
-
-Writing to the broker before the database commit was rejected because a crash between the two loses or double-sends with no row to repair from.
+Change data capture was rejected for the operational surface above. Writing a queue message before the database commit was rejected because a crash between the two leaves nothing to repair from. Keeping an append-only event outbox plus a broker was rejected in ADR 0002.

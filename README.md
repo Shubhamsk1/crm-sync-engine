@@ -1,6 +1,6 @@
 # crm-sync-engine
 
-crm-sync-engine is a multi-tenant Go service that synchronizes contacts, deals, and activities both ways across HubSpot, Salesforce, and Pipedrive, and exposes a permissioned MCP server so an AI agent can read and write that data without receiving CRM credentials. PostgreSQL is the system of record, RabbitMQ distributes work, and Redis holds a per-connection rate limit. The target is 20,000 to 100,000 record changes per tenant per day. The binding constraint is the CRM's rate limit, and the design is built around staying inside it without losing a committed write or duplicating a record.
+crm-sync-engine is a multi-tenant Go service that synchronizes contacts and deals both ways between HubSpot and Salesforce, and exposes a permissioned MCP server so an agent can read and write that data without receiving CRM credentials. PostgreSQL is the system of record and the work queue. Redis holds a per-connection rate limit. The target is 20,000 to 100,000 record changes per tenant per day. The binding constraint is the CRM's rate limit. Pipedrive, then activities, follow the first pair.
 
 ## Architecture
 
@@ -11,77 +11,62 @@ flowchart LR
     operator[Operator]
   end
   subgraph edge [Edge]
-    alb[Load balancer]
+    http[HTTP port]
   end
   subgraph vendors [CRM APIs]
     hs[HubSpot]
     sf[Salesforce]
-    pd[Pipedrive]
   end
   subgraph compute [Workloads]
     wh[webhook-ingress]
     api[api]
     mcp[mcp-server]
-    relay[outbox-relay]
     worker[worker]
   end
   subgraph stores [State]
     pg[(PostgreSQL)]
     redis[(Redis)]
-    mq[[RabbitMQ]]
   end
-  agent --> alb
-  operator --> alb
-  alb --> mcp
-  alb --> api
-  alb --> wh
-  hs --> alb
-  pd --> alb
+  agent --> http
+  operator --> http
+  http --> mcp
+  http --> api
+  http --> wh
+  hs --> http
   wh --> pg
   api --> pg
   mcp --> pg
-  relay --> pg
-  relay --> mq
-  mq --> worker
-  worker --> redis
   worker --> pg
+  worker --> redis
   worker --> hs
   worker --> sf
-  worker --> pd
-  sf --> worker
 ```
 
-HubSpot and Pipedrive call the webhook ingress. Salesforce Change Data Capture is pulled by the worker. Upserts go out through the worker, one rate-limited connection at a time. Agents talk only to the MCP server. The canonical record stays in Postgres. The broker carries identifiers, and a lost queue is replayed from the outbox.
+Polling is the source of truth. A webhook is a hint to fetch one record. Workers claim a dirty row from Postgres with `FOR UPDATE SKIP LOCKED`, at most a fixed share per tenant, and push the latest canonical state. Redis is only the rate limiter. One tenant's backlog cannot sit in a broker queue ahead of everyone else, because there is no broker queue.
 
 ## Design
 
-- [High-level design](docs/01-hld.md) — problem, guarantees, flows, capacity, security.
-- [Low-level design](docs/02-lld.md) — packages, connector contract, limiter, mapping, MCP tools, sequences.
-- [Database design](docs/03-database-design.md) — schema, indexes, retention, Redis keys.
-- [Infrastructure design](docs/04-infra-design.md) — Compose, EKS, Terraform sketch, cost, recovery.
-- [ADR 0001](docs/adr/0001-postgres-transactional-outbox.md) — transactional outbox versus change data capture.
-- [ADR 0002](docs/adr/0002-rabbitmq-consistent-hash-and-fair-relay.md) — RabbitMQ, shards, and the fair relay.
-- [ADR 0003](docs/adr/0003-redis-adaptive-rate-limiter.md) — shared AIMD limiter.
-- [ADR 0004](docs/adr/0004-per-field-conflict-resolution.md) — version vectors and source-of-truth.
-- [ADR 0005](docs/adr/0005-mcp-transport-and-write-safety.md) — MCP transports and confirm-before-write.
+- [High-level design](docs/01-hld.md) — scope, guarantees, flows, capacity, open questions.
+- [Low-level design](docs/02-lld.md) — connector contract, claim SQL, three-way merge, MCP approval.
+- [Database design](docs/03-database-design.md) — schema, grants, Redis keys.
+- [Infrastructure design](docs/04-infra-design.md) — Compose, one VM, cost, recovery.
+- [ADR 0001](docs/adr/0001-postgres-transactional-outbox.md) — the dirty row commits with the change.
+- [ADR 0002](docs/adr/0002-postgres-work-queue.md) — why the queue is Postgres.
+- [ADR 0003](docs/adr/0003-redis-adaptive-rate-limiter.md) — AIMD, and what a Redis outage stops.
+- [ADR 0004](docs/adr/0004-three-way-field-merge.md) — conflicts.
+- [ADR 0005](docs/adr/0005-mcp-transport-and-write-safety.md) — preview, then a person's approval.
 
 ## MVP roadmap
 
-The design milestone is this set of documents. The boxes below are the build, in the order the design assumes.
-
-- [ ] Go module, goose migrations, and the schema in the database design
-- [ ] Connector interface, typed errors, and HubSpot, Salesforce, and Pipedrive implementations
-- [ ] Transactional outbox, fair relay, and the RabbitMQ topology
-- [ ] Worker, batcher, idempotency keys, and dead-letter replay
-- [ ] Redis rate limiter with AIMD, daily budget, and in-flight leases
-- [ ] Field mapping and per-field conflict resolution, including echo suppression
-- [ ] Webhook ingress, signature checks, and the polling fallback state machine
-- [ ] MCP server: `search_contacts`, `update_deal_stage`, `log_activity`, scopes, dry-run, audit
-- [ ] Docker Compose, Helm chart, and the Terraform stack
-- [ ] GitHub Actions: tests, migration check, image build, manual production approval
-- [ ] Benchmark harness and the 5× bar against the fake CRM
-- [ ] Chaos test: kill mid-sync, inject 429 and 500, prove no duplicates and no lost writes
-- [ ] Stretch: LLM field-mapping suggester, eval set, human activation only
+- [ ] Foundation: module, schema, fake CRM, Compose, CI
+- [ ] HubSpot and Salesforce connectors for contacts and deals, poll first, limiter on every HTTP call
+- [ ] Worker claim, three-way merge, email match, schema provisioning
+- [ ] MCP search and deal-stage updates with human approval, quotas, and audit
+- [ ] Pipedrive, with create-intent dedupe and a duplicate detector
+- [ ] Activities, after reference fields and external-id support are confirmed
+- [ ] Benchmark harness and the 5× bar
+- [ ] Chaos test: kill mid-push, inject 429 and 500
+- [ ] Stretch: mapping suggester, eval set, human activation only
 
 ## License
 

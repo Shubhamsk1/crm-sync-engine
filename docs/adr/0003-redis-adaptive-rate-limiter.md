@@ -5,30 +5,35 @@
 
 ## Context
 
-Every worker replica calls the same CRM connection, and the CRM counts them as one tenant. An in-process token bucket on each replica multiplies the allowed rate by the replica count. KEDA can run 16 workers. Sixteen times even a conservative bucket will trip a 429 storm and, on HubSpot and Pipedrive, can spend a daily budget that does not reset until midnight.
+Every worker calls the same CRM connection, and the CRM counts them as one tenant. An in-process bucket on each process multiplies the allowed rate by the process count. A static sleep ignores `Retry-After`, ignores a daily budget, and stalls every tenant on that process.
 
-The published limits differ by vendor, by plan, and by the hour. HubSpot meters a 10-second window and a daily pool. Salesforce meters a daily allocation and a concurrency cap on long calls. Pipedrive meters a token budget and a 2-second burst, and its reset header is a duration, not a timestamp. A static sleep between calls ignores all of that, and it stalls every tenant sharing the worker.
+HubSpot meters 110 requests per 10 seconds for a public OAuth app, plus a separate search limit. Salesforce meters a daily allocation. Pipedrive, later, meters a 2-second burst per token and a daily token cost that depends on the endpoint. The bucket has to learn, and it has to be shared.
+
+AIMD is the showcase. A fixed bucket that only honors `Retry-After` would ship the MVP. We keep AIMD because the benchmark is supposed to show the rate finding the ceiling, and we keep the corrections that stop it collapsing under its own concurrency.
 
 ## Decision
 
-The bucket lives in Redis, one hash per connection, mutated only by a Lua script so concurrent workers cannot overspend. The rate moves with AIMD. It starts at 30% of the published ceiling, adds 5% of the ceiling after each clean 30 seconds, and halves on a 429, down to a floor. `Retry-After` is honored by a cooldown in the same hash. A daily exhaustion is not AIMD: the outbox row is parked until the provider reset, and the attempt counter is not incremented.
+One Lua script mutates every key for a connection. The keys share a hash tag, `rl:{<connection_id>}:bucket`, `rl:{<connection_id>}:daily`, `rl:{<connection_id>}:inflight`, and `rl:{<connection_id>}:search`. The script reads `redis.call('TIME')`. It does not trust the caller's clock.
 
-A sorted set per connection caps in-flight calls, with a 60-second lease so a dead worker's slot returns. A pause key tells the relay to stop publishing that connection while the cooldown lasts.
+Acquire checks the daily budget, refills, takes tokens, and takes an in-flight lease. If any step fails, nothing is consumed. There is no second script that refunds.
 
-When Redis is down, acquire fails closed. Workers do not fall open to a process-local bucket.
+A 429 halves the rate at most once per provider window. The script stores `last_decrease_ms`. A 429 whose request was issued before that timestamp does not decrease again. The in-flight cap is what used to turn one burst of 429s into eight halvings.
+
+Search calls use the search key and a search weight. Every other connector HTTP call uses the main key, including poll, fetch, refresh, schema provisioning, and the Salesforce Limits read. The weight is the endpoint cost. For Pipedrive that weight is the published token cost, not 1.
+
+When Redis is down, acquire fails closed. Every tenant's outbound rows are parked 30 seconds out. Webhook accept, merge of a payload already in Postgres, and MCP search do not call Redis, so they continue.
 
 ## Consequences
 
 - Scaling workers does not scale one tenant's request rate.
-- A 429 from one connection slows that connection. Other connections keep their own buckets and their own relay quantum.
-- Redis is disposable. A missing key reseeds at the start fraction, which is the safe direction. The limiter reads and writes the primary only.
-- A Redis outage pauses sync and pages. MCP reads keep working, because they do not consult the bucket. The alternative, a degraded local bucket at `min_rate / N`, needs a reliable N. KEDA's replica count is a poor N, and an underestimate overshoots the CRM. A pause is cheaper than a ban.
-- Floats are stored as strings. Redis coerces Lua numbers to integers, and a rate of 5.7 truncated to 5 would be a real bug. The script formats `%.6f`.
+- A Redis failover pauses outbound sync for every tenant for about as long as the failover. On the MVP VM that is "Redis is down," and the pause is the intended behavior. A ban costs more than a pause.
+- A missing key reseeds at 30% of the ceiling. Redis stores no canonical data.
+- Floats are stored as strings. Redis coerces Lua numbers to integers.
 
 ## Alternatives
 
-An in-process bucket was rejected for the multiplication problem above. It is the right tool for a single-process demo and the wrong tool the moment HPA adds a pod.
+An in-process bucket was rejected because N processes would send N times the rate.
 
-A Postgres row updated with `UPDATE ... RETURNING` can implement a bucket and would keep one less datastore. Every CRM call would take a row lock and a commit on the same primary that holds the outbox. At a backfill of several hundred requests per second against one connection, that lock is a hotspot next to the outbox claim. Redis exists so the hot key stays off the primary. The daily budget mirror is small enough that Postgres could hold it. Splitting the limiter across two stores is a worse design than putting all of it in Redis.
+A Postgres row as the bucket would put a hot update on the same primary that serves the claim. The claim is the primary's job. The bucket is Redis's.
 
-A third-party API gateway in front of the CRMs was rejected because the limit is per tenant per CRM, the adaptation depends on provider-specific headers, and the gateway would not know about our outbox pause flag.
+A fixed bucket without AIMD remains a reasonable deletion if the benchmark never needs the adaptive story. It is not the decision.
